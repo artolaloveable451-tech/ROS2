@@ -25,15 +25,22 @@ EXPECTED_ARGUMENTS = {
     'start_description',
     'start_imu',
     'imu_mock',
+    'start_base_driver',
     'start_gazebo',
+    'gazebo_headless',
     'start_nav2',
     'start_perception',
     'start_moveit',
     'start_task_manager',
 }
 
-# 已接线的子系统清单：M1 = 车体描述，M2 = IMU
-WIRED_SUBSYSTEM_FILES = {'description.launch.py', 'imu.launch.py'}
+# 已接线的子系统清单：M1 = 车体描述，M2 = IMU，M3 = 底盘驱动 + Gazebo 仿真
+WIRED_SUBSYSTEM_FILES = {
+    'description.launch.py',
+    'imu.launch.py',
+    'base_driver.launch.py',
+    'sim.launch.py',
+}
 
 LAUNCH_FILE_NAME = 'bringup.launch.py'
 LAUNCH_FILE_PATTERN = re.compile(r'([A-Za-z0-9_]+\.launch\.py)')
@@ -42,6 +49,8 @@ LAUNCH_FILE_PATTERN = re.compile(r'([A-Za-z0-9_]+\.launch\.py)')
 EXPECTED_NODE_PACKAGES = {
     'description.launch.py': 'robot_state_publisher',
     'imu.launch.py': 'warehouse_imu',
+    'base_driver.launch.py': 'warehouse_bringup',
+    'sim.launch.py': 'ros_gz_bridge',
 }
 
 
@@ -148,16 +157,76 @@ def test_wired_subsystem_really_brings_up_its_node(launch_description, file_name
         f'{file_name} 应启动 {expected_package}，实际为: {node_packages}')
 
 
-@pytest.mark.parametrize('file_name', sorted(WIRED_SUBSYSTEM_FILES))
-def test_wired_subsystem_launch_file_exists(file_name):
-    owner = 'warehouse_bringup' if file_name == 'description.launch.py' else None
-    if owner is None:
-        return
-    share_path = os.path.join(get_package_share_directory(owner), 'launch', file_name)
-    assert os.path.exists(share_path), f'被 include 的 launch 文件不存在: {share_path}'
-
-
 def test_imu_subsystem_launch_file_is_installed():
     share_path = os.path.join(
         get_package_share_directory('warehouse_imu'), 'launch', 'imu.launch.py')
     assert os.path.exists(share_path), 'warehouse_imu 的 launch 文件必须安装到 share'
+
+
+def test_gazebo_subsystem_launch_file_is_installed():
+    share_path = os.path.join(
+        get_package_share_directory('warehouse_gazebo'), 'launch', 'sim.launch.py')
+    assert os.path.exists(share_path), 'warehouse_gazebo 的 launch 文件必须安装到 share'
+
+
+def _flatten_substitutions(value):
+    """Flatten arbitrarily nested substitution containers into one flat list."""
+    if isinstance(value, (list, tuple)):
+        flattened = []
+        for item in value:
+            flattened.extend(_flatten_substitutions(item))
+        return flattened
+    return [value]
+
+
+def _performed_command(entity, context):
+    """Flatten an ExecuteProcess command into one string (launch nests cmd parts)."""
+    from launch.utilities import perform_substitutions
+
+    return ' '.join(perform_substitutions(context, _flatten_substitutions(entity.cmd)))
+
+
+def _context_with_declared_defaults(entities):
+    """Build a LaunchContext filled with every declared argument default."""
+    # cmd 里会出现 LaunchConfiguration('verbose') 这类替换；没有这些默认值，
+    # 求值会抛 SubstitutionFailure（这正是上一版的失败原因）。
+    from launch import LaunchContext
+    from launch.utilities import perform_substitutions
+
+    context = LaunchContext()
+    for entity in entities:
+        if isinstance(entity, DeclareLaunchArgument) and entity.default_value is not None:
+            context.launch_configurations[entity.name] = perform_substitutions(
+                context, _flatten_substitutions(entity.default_value))
+    return context
+
+
+def _first_command_text(entity):
+    """Return the literal first token of an ExecuteProcess command, or ''."""
+    parts = _flatten_substitutions(entity.cmd)
+    return getattr(parts[0], 'text', '') if parts else ''
+
+
+def test_sim_launch_starts_exactly_one_gazebo_process():
+    """Headless and GUI branches must be mutually exclusive."""
+    from launch.actions import ExecuteProcess
+
+    share_path = os.path.join(
+        get_package_share_directory('warehouse_gazebo'), 'launch', 'sim.launch.py')
+    spec = importlib.util.spec_from_file_location('sim_launch_under_test', share_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    entities = module.generate_launch_description().entities
+    # 注意：launch_ros 的 Node 是 ExecuteProcess 的子类，所以这里用精确类型过滤，
+    # 只留下本文件自己起的裸进程（也就是两个互斥的 ign gazebo 分支）。
+    gazebo_processes = [
+        entity for entity in entities
+        if type(entity) is ExecuteProcess and _first_command_text(entity) == 'ign'
+    ]
+    assert len(gazebo_processes) == 2, '应恰好有无头/带 GUI 两个互斥分支'
+    assert all(entity.condition is not None for entity in gazebo_processes), (
+        '两个 Gazebo 分支都必须带条件，否则会同时启动')
+    condition_types = {type(entity.condition).__name__ for entity in gazebo_processes}
+    assert condition_types == {'IfCondition', 'UnlessCondition'}, (
+        f'两个分支的条件必须互补，实际 {condition_types}')

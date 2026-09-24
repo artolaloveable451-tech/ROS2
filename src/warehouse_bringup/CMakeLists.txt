@@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.8)
 project(warehouse_bringup)
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
+
+# 底盘抽象层（D1 待定项的当前落点）：
+#   kinematics.py 是 Python 库（纯函数，可单元测试）
+#   base_driver_node.py 安装为可执行文件 base_driver_node
+ament_python_install_package(${PROJECT_NAME})
+
+install(PROGRAMS
+  scripts/base_driver_node.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME base_driver_node
+)
 
 install(DIRECTORY launch config maps rviz
   DESTINATION share/${PROJECT_NAME}
@@ -11,7 +23,7 @@ if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
 
-  # 见上方注释：显式停用暂不适用或依赖外网的 linter
+  # 见 warehouse_msgs/CMakeLists.txt 的说明：显式停用暂不适用或依赖外网的 linter
   set(ament_cmake_copyright_FOUND TRUE)
   set(ament_cmake_cppcheck_FOUND TRUE)
   set(ament_cmake_cpplint_FOUND TRUE)
@@ -25,5 +37,12 @@ if(BUILD_TESTING)
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}
     TIMEOUT 60
   )
+
+  # 麦轮运动学：IK/FK 互逆、里程计积分
+  ament_add_pytest_test(kinematics test/test_kinematics.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}
+    TIMEOUT 60
+  )
 endif()
+
 ament_package()

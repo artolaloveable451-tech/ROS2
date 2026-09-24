@@ -1,0 +1,26 @@
+# 底盘驱动参数（PDF §5 的"底盘抽象层"）
+#
+# 这里的几何值必须与 warehouse_description/urdf 里的属性一致：
+# 不一致会导致"指令速度与里程计速度不匹配"这类极难查的问题。
+# M3 起由架构文档 §7 的"单一真源"约束保证；改一侧必须改另一侧。
+
+base_driver:
+  ros__parameters:
+    wheel_radius: 0.075      # 与 xacro 的 wheel_radius 一致
+    half_base_x: 0.175       # wheel_base_x / 2
+    half_base_y: 0.160       # wheel_base_y / 2
+    max_wheel_speed: 30.0    # rad/s，与关节 limit 一致
+    wheel_joints:
+      - front_left_wheel_joint
+      - front_right_wheel_joint
+      - rear_left_wheel_joint
+      - rear_right_wheel_joint
+    cmd_vel_topic: /cmd_vel
+    wheel_command_topic: /wheel_velocity_controller/commands
+    odom_topic: /odom
+    odom_frame: odom
+    base_frame: base_footprint
+    publish_rate: 30.0
+    odom_position_stddev: 0.01
+    odom_yaw_stddev: 0.02
+    cmd_vel_timeout_s: 0.5   # 超时未收到指令就当停止（安全兜底）

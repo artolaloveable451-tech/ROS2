@@ -27,7 +27,7 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('start_description')),
     )
 
-    # IMU 感知（M2）：imu_mock 让"没有硬件"也能跑通全链路
+    # IMU 感知（M2）
     imu = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
             PathJoinSubstitution([FindPackageShare('warehouse_imu'), 'launch', 'imu.launch.py'])
@@ -39,9 +39,26 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('start_imu')),
     )
 
+    # 底盘抽象层（M3）：/cmd_vel <-> 四轮速度 + 里程计；仿真与真机共用同一个节点
+    base_driver = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution([bringup_share, 'launch', 'base_driver.launch.py'])
+        ]),
+        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        condition=IfCondition(LaunchConfiguration('start_base_driver')),
+    )
+
+    # Gazebo 仿真（M3）：只含仿真侧；机器人描述仍由上面的 description 提供，避免双发布者
+    simulation = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution(
+                [FindPackageShare('warehouse_gazebo'), 'launch', 'sim.launch.py'])
+        ]),
+        launch_arguments={'headless': LaunchConfiguration('gazebo_headless')}.items(),
+        condition=IfCondition(LaunchConfiguration('start_gazebo')),
+    )
+
     # 以下子系统的开关在 M1 就固定下来（契约先行），接线按里程碑推进：
-    #   M2  start_imu            -> warehouse_imu/launch/imu.launch.py（已接线）
-    #   M3  start_gazebo         -> warehouse_gazebo/launch/sim.launch.py（含 ros_gz 桥接与控制器）
     #   M4  start_nav2           -> warehouse_bringup/launch/nav2.launch.py
     #   M5  start_perception     -> warehouse_perception/launch/perception.launch.py
     #   M6  start_moveit         -> warehouse_manipulation/launch/moveit.launch.py
@@ -56,13 +73,19 @@ def generate_launch_description():
             description='启动 robot_state_publisher（TF 树根）'),
         DeclareLaunchArgument(
             'start_imu', default_value='false',
-            description='[M2] 启动 IMU 节点'),
+            description='[M2] 启动 IMU 节点（真机路径；仿真时由 Gazebo 传感器提供 IMU，二者互斥）'),
         DeclareLaunchArgument(
             'imu_mock', default_value='false',
             description='[M2] IMU 使用内置 mock 字节流（无硬件联调用）'),
         DeclareLaunchArgument(
+            'start_base_driver', default_value='true',
+            description='[M3] 启动底盘驱动（/cmd_vel -> 四轮，轮速 -> /odom 与 TF）'),
+        DeclareLaunchArgument(
             'start_gazebo', default_value='false',
-            description='[M3] 启动 Gazebo 仿真、桥接与 ros2_control'),
+            description='[M3] 启动 Gazebo 仿真、传感器桥接与 ros2_control'),
+        DeclareLaunchArgument(
+            'gazebo_headless', default_value='true',
+            description='[M3] Gazebo 无头运行（server-only + 离屏渲染）'),
         DeclareLaunchArgument(
             'start_nav2', default_value='false',
             description='[M4] 启动 Nav2 导航栈'),
@@ -77,4 +100,4 @@ def generate_launch_description():
             description='[M8] 启动任务调度节点'),
     ]
 
-    return LaunchDescription(declared_arguments + [description, imu])
+    return LaunchDescription(declared_arguments + [description, imu, base_driver, simulation])

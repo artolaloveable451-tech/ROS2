@@ -1,0 +1,38 @@
+<?xml version="1.0"?>
+<!--
+  蓝色周转箱（M5 视觉检测 / M6 抓取的目标物）。
+
+  颜色是刻意选的纯蓝：M5 的 HSV 分割阈值就按这个 diffuse 值标定，
+  所以改这里必须同步改 warehouse_perception/config/perception.yaml。
+-->
+<sdf version="1.8">
+  <model name="tote">
+    <link name="tote_link">
+      <pose>0 0 0 0 0 0</pose>
+      <inertial>
+        <mass>1.5</mass>
+        <inertia>
+          <ixx>0.0072</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>0.0174</iyy><iyz>0</iyz>
+          <izz>0.0222</izz>
+        </inertia>
+      </inertial>
+      <visual name="visual">
+        <geometry><box><size>0.30 0.20 0.15</size></box></geometry>
+        <material>
+          <ambient>0.05 0.15 0.65 1</ambient>
+          <diffuse>0.10 0.25 0.85 1</diffuse>
+          <specular>0.1 0.1 0.1 1</specular>
+        </material>
+      </visual>
+      <collision name="collision">
+        <geometry><box><size>0.30 0.20 0.15</size></box></geometry>
+        <surface>
+          <friction>
+            <ode><mu>0.8</mu><mu2>0.8</mu2></ode>
+          </friction>
+        </surface>
+      </collision>
+    </link>
+  </model>
+</sdf>

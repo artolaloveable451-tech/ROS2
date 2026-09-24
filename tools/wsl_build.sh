@@ -67,7 +67,7 @@ IFACE_RC=${PIPESTATUS[0]}
 echo "IFACE_RC=$IFACE_RC" | tee -a "$SUMMARY"
 
 echo "--- 已注册的可执行入口 ---" | tee -a "$SUMMARY"
-for p in warehouse_imu warehouse_perception warehouse_task_manager warehouse_manipulation; do
+for p in warehouse_imu warehouse_perception warehouse_task_manager warehouse_manipulation warehouse_bringup; do
   out=$(ros2 pkg executables "$p" 2>/dev/null)
   if [ -n "$out" ]; then
     echo "$out" | tee -a "$SUMMARY"

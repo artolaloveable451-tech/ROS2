@@ -1,0 +1,65 @@
+# ros2_control 控制器配置（PDF §5）
+#
+# 分工：
+#   joint_state_broadcaster —— 把全部关节状态发到 /joint_states（base_driver 用它算里程计，
+#                              robot_state_publisher 用它算 TF）
+#   wheel_velocity_controller —— 四轮速度接口，唯一被 base_driver 写入的控制器
+#   arm_controller（JTC）—— 6 轴臂的位置轨迹接口，M6 抓取用
+#   gripper_controller —— 夹爪开合（位置）
+#
+# update_rate 取 100 Hz：与 IMU 100 Hz 一致，便于 M3 之后的 EKF 对齐时间基（见 architecture.md D5）。
+
+controller_manager:
+  ros__parameters:
+    update_rate: 100
+    use_sim_time: true
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    wheel_velocity_controller:
+      type: velocity_controllers/JointGroupVelocityController
+
+    arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+    gripper_controller:
+      type: position_controllers/JointGroupPositionController
+
+wheel_velocity_controller:
+  ros__parameters:
+    joints:
+      - front_left_wheel_joint
+      - front_right_wheel_joint
+      - rear_left_wheel_joint
+      - rear_right_wheel_joint
+    interface_name: velocity
+    # 指令顺序必须与上面的 joints 顺序严格一致：base_driver 按同一顺序下发
+    command_interfaces: [velocity]
+    state_interfaces: [velocity, position]
+
+arm_controller:
+  ros__parameters:
+    joints:
+      - arm_joint_1
+      - arm_joint_2
+      - arm_joint_3
+      - arm_joint_4
+      - arm_joint_5
+      - arm_joint_6
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    allow_partial_joints_goal: false
+    constraints:
+      stopped_velocity_tolerance: 0.05
+      goal_time: 2.0
+    open_loop_control: false
+
+gripper_controller:
+  ros__parameters:
+    joints:
+      - gripper_left_joint
+      - gripper_right_joint
+    interface_name: position
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]

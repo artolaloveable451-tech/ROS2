@@ -1,19 +1,18 @@
 <?xml version="1.0"?>
 <!--
-  warehouse_robot 车体描述 —— M1 阶段只落地「帧骨架 + 几何属性」。
+  warehouse_robot 整车描述（M3：在 M1 帧骨架基础上展开为可仿真的完整模型）。
 
-  本文件是车体几何的**单一真源**：Nav2 的 footprint、相机安装位姿、仿真模型、
-  MoveIt 的 SRDF 都从这里取数，改这里就能全链路一致。
+  本文件是车体几何的**单一真源**：Nav2 footprint、相机安装位、仿真模型、MoveIt SRDF 都从这里取数。
 
-  M1 范围（已落地）：
-    - 公制属性集中定义（底盘尺寸、轮径轮距、各传感器/机械臂安装偏移）
-    - base_footprint → base_link → {imu_link, camera_link→camera_optical_frame, arm_base_link→tool0}
-    - 四轮与 6 轴臂的**帧名**已在此约定，M3 把它们展开为非固定关节链
+  M3 新增：
+    - 4 个麦轮（continuous joint，轮轴沿 y）与各向异性摩擦（滚动方向高摩擦、侧向低摩擦）
+    - 6 轴臂链 arm_link_1..6 + tool0（revolute，带限位），工具帧名与 M1 约定一致
+    - 夹爪：gripper_base_link + 左右指（prismatic）
+    - 传感器：gpu_lidar（laser_link）、rgbd_camera（camera_link）、imu（imu_link）
+    - ros2_control 系统标签（gz_ros2_control/GazeboSimSystem）
 
-  M3 会在此基础上追加（不重写本文件的结构）：
-    - 4 个麦轮 link 与 continuous joint、激光雷达 laser_link
-    - 6 轴臂的 arm_link_1..6 链与夹爪 gripper_left/right_link
-    - Gazebo 标签（惯性、碰撞材质、传感器插件、ros2_control 标签）
+  物理诚实说明：麦轮辊子未建模，侧向滑动靠 collision 的 mu2 近似。
+  这对"能横移"够用，但不等于真实麦轮的辊子接触；精确的麦轮摩擦模型留待需要时再补。
 -->
 <robot name="warehouse_robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
 
@@ -24,40 +23,52 @@
   <xacro:property name="chassis_width"  value="0.45"/>
   <xacro:property name="chassis_height" value="0.18"/>
   <xacro:property name="chassis_mass"   value="22.0"/>
-  <!-- base_link 取在轮轴高度（底盘几何中心），base_footprint 在地面 -->
-  <xacro:property name="base_link_z"    value="0.10"/>
 
-  <!-- 麦轮（M3 使用；此处定义以便全工程共用同一组参数） -->
-  <xacro:property name="wheel_radius"     value="0.075"/>
-  <xacro:property name="wheel_width"      value="0.040"/>
-  <xacro:property name="wheel_base_x"     value="0.35"/>   <!-- 前后轮距（同侧） -->
-  <xacro:property name="wheel_base_y"     value="0.32"/>   <!-- 左右轮距 -->
-  <xacro:property name="wheel_mass"       value="1.2"/>
+  <!-- 麦轮 -->
+  <xacro:property name="wheel_radius"  value="0.075"/>
+  <xacro:property name="wheel_width"   value="0.040"/>
+  <xacro:property name="wheel_base_x"  value="0.35"/>
+  <xacro:property name="wheel_base_y"  value="0.32"/>
+  <xacro:property name="wheel_mass"    value="1.2"/>
 
-  <!-- IMU：装在底盘中心上方，靠近旋转中心以减小离心影响 -->
+  <!-- base_link 取在轮轴高度：轮心与 base_link 同高，轮子才真正着地 -->
+  <xacro:property name="base_link_z" value="${wheel_radius}"/>
+
+  <!-- IMU：靠近车体旋转中心，减小离心影响 -->
   <xacro:property name="imu_x" value="0.00"/>
   <xacro:property name="imu_y" value="0.00"/>
   <xacro:property name="imu_z" value="0.05"/>
 
   <!-- RGB-D 相机：车体前部，俯角向下看货架中层 -->
-  <xacro:property name="camera_x"    value="0.20"/>
-  <xacro:property name="camera_y"    value="0.00"/>
-  <xacro:property name="camera_z"    value="0.30"/>
+  <xacro:property name="camera_x"     value="0.20"/>
+  <xacro:property name="camera_y"     value="0.00"/>
+  <xacro:property name="camera_z"     value="0.30"/>
   <xacro:property name="camera_pitch" value="-0.15"/>
 
-  <!-- 6 轴臂：底盘上表面偏后，给前方相机留视野 -->
-  <xacro:property name="arm_x" value="-0.10"/>
-  <xacro:property name="arm_y" value="0.00"/>
-  <xacro:property name="arm_z" value="0.09"/>
-  <!-- tool0：M1 只是占位高度，M3 展开 6 轴链后由正运动学决定 -->
-  <xacro:property name="tool0_placeholder_z" value="0.30"/>
-
-  <!-- 激光雷达（M3 加入 link 与 joint，此处先约定安装位） -->
+  <!-- 2D 激光：前方偏上，扫货架与通道 -->
   <xacro:property name="laser_x" value="0.16"/>
   <xacro:property name="laser_y" value="0.00"/>
   <xacro:property name="laser_z" value="0.34"/>
 
-  <!-- ==================== 惯性辅助宏 ==================== -->
+  <!-- 6 轴臂安装位与各段长度 -->
+  <xacro:property name="arm_x" value="-0.10"/>
+  <xacro:property name="arm_y" value="0.00"/>
+  <xacro:property name="arm_z" value="0.09"/>
+  <xacro:property name="arm_link1_len" value="0.08"/>
+  <xacro:property name="arm_link2_len" value="0.20"/>
+  <xacro:property name="arm_link3_len" value="0.18"/>
+  <xacro:property name="arm_link4_len" value="0.10"/>
+  <xacro:property name="arm_link5_len" value="0.07"/>
+  <xacro:property name="arm_link6_len" value="0.05"/>
+  <xacro:property name="arm_radius"    value="0.035"/>
+  <xacro:property name="arm_mass_scale" value="1.0"/>
+
+  <!-- 夹爪 -->
+  <xacro:property name="gripper_base_len" value="0.05"/>
+  <xacro:property name="gripper_finger_len" value="0.06"/>
+  <xacro:property name="gripper_max_opening" value="0.04"/>
+
+  <!-- ==================== 惯性宏 ==================== -->
   <xacro:macro name="box_inertia" params="m x y z">
     <inertial>
       <mass value="${m}"/>
@@ -80,6 +91,43 @@
   <material name="chassis_grey"><color rgba="0.35 0.38 0.42 1.0"/></material>
   <material name="sensor_black"><color rgba="0.10 0.10 0.12 1.0"/></material>
   <material name="arm_white"><color rgba="0.90 0.90 0.92 1.0"/></material>
+  <material name="wheel_dark"><color rgba="0.15 0.15 0.18 1.0"/></material>
+  <material name="gripper_metal"><color rgba="0.65 0.68 0.72 1.0"/></material>
+
+  <!-- ==================== 麦轮宏 ==================== -->
+  <xacro:macro name="mecanum_wheel" params="name x y">
+    <link name="${name}_wheel_link">
+      <visual>
+        <origin xyz="0 0 0" rpy="${pi / 2} 0 0"/>
+        <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+        <material name="wheel_dark"/>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0" rpy="${pi / 2} 0 0"/>
+        <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+        <surface>
+          <friction>
+            <!-- fdir1 沿车体 x（滚动方向）高摩擦；侧向 mu2 低摩擦，近似麦轮的辊子滑动 -->
+            <ode>
+              <mu>1.0</mu>
+              <mu2>0.05</mu2>
+              <fdir1>1 0 0</fdir1>
+            </ode>
+          </friction>
+        </surface>
+      </collision>
+      <xacro:cylinder_inertia m="${wheel_mass}" r="${wheel_radius}" h="${wheel_width}"/>
+    </link>
+
+    <joint name="${name}_wheel_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="${name}_wheel_link"/>
+      <origin xyz="${x} ${y} 0" rpy="0 0 0"/>
+      <axis xyz="0 1 0"/>
+      <limit effort="20.0" velocity="30.0"/>
+      <dynamics damping="0.02" friction="0.01"/>
+    </joint>
+  </xacro:macro>
 
   <!-- ==================== 基座 ==================== -->
   <link name="base_footprint"/>
@@ -103,6 +151,13 @@
     <xacro:box_inertia m="${chassis_mass}" x="${chassis_length}" y="${chassis_width}" z="${chassis_height}"/>
   </link>
 
+  <!-- ==================== 四个麦轮 ==================== -->
+  <!-- 车体 x 向前、y 向左；fl=前左, fr=前右, rl=后左, rr=后右 -->
+  <xacro:mecanum_wheel name="front_left"  x="${wheel_base_x / 2}"  y="${wheel_base_y / 2}"/>
+  <xacro:mecanum_wheel name="front_right" x="${wheel_base_x / 2}"  y="${-wheel_base_y / 2}"/>
+  <xacro:mecanum_wheel name="rear_left"   x="${-wheel_base_x / 2}" y="${wheel_base_y / 2}"/>
+  <xacro:mecanum_wheel name="rear_right"  x="${-wheel_base_x / 2}" y="${-wheel_base_y / 2}"/>
+
   <!-- ==================== IMU ==================== -->
   <link name="imu_link">
     <visual>
@@ -118,8 +173,28 @@
     <origin xyz="${imu_x} ${imu_y} ${imu_z}" rpy="0 0 0"/>
   </joint>
 
+  <gazebo reference="imu_link">
+    <sensor name="imu_sensor" type="imu">
+      <always_on>true</always_on>
+      <update_rate>100</update_rate>
+      <topic>imu</topic>
+      <gz_frame_id>imu_link</gz_frame_id>
+      <imu>
+        <angular_velocity>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></z>
+        </angular_velocity>
+        <linear_acceleration>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></z>
+        </linear_acceleration>
+      </imu>
+    </sensor>
+  </gazebo>
+
   <!-- ==================== RGB-D 相机 ==================== -->
-  <!-- camera_link 遵守机体约定：x 前、y 左、z 上 -->
   <link name="camera_link">
     <visual>
       <geometry><box size="0.09 0.025 0.025"/></geometry>
@@ -134,16 +209,86 @@
     <origin xyz="${camera_x} ${camera_y} ${camera_z}" rpy="0 ${camera_pitch} 0"/>
   </joint>
 
-  <!-- camera_optical_frame 遵守光学约定：x 右、y 下、z 前（REP 103） -->
+  <!-- camera_optical_frame：光学约定（x 右、y 下、z 前，REP 103） -->
   <link name="camera_optical_frame"/>
-
   <joint name="camera_optical_joint" type="fixed">
     <parent link="camera_link"/>
     <child link="camera_optical_frame"/>
     <origin xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
   </joint>
 
-  <!-- ==================== 机械臂安装面（6 轴链在 M3/M6 展开） ==================== -->
+  <gazebo reference="camera_link">
+    <sensor name="rgbd_camera" type="rgbd_camera">
+      <always_on>true</always_on>
+      <update_rate>15</update_rate>
+      <topic>camera</topic>
+      <!-- 感知节点只认光学坐标系下的数据，所以这里直接发布光学帧名 -->
+      <gz_frame_id>camera_optical_frame</gz_frame_id>
+      <camera>
+        <horizontal_fov>1.2</horizontal_fov>
+        <image>
+          <width>640</width>
+          <height>480</height>
+          <format>R8G8B8</format>
+        </image>
+        <clip>
+          <near>0.05</near>
+          <far>8.0</far>
+        </clip>
+        <noise>
+          <type>gaussian</type>
+          <mean>0.0</mean>
+          <stddev>0.007</stddev>
+        </noise>
+      </camera>
+    </sensor>
+  </gazebo>
+
+  <!-- ==================== 2D 激光 ==================== -->
+  <link name="laser_link">
+    <visual>
+      <geometry><cylinder radius="0.04" length="0.035"/></geometry>
+      <material name="sensor_black"/>
+    </visual>
+    <xacro:cylinder_inertia m="0.09" r="0.04" h="0.035"/>
+  </link>
+
+  <joint name="laser_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="laser_link"/>
+    <origin xyz="${laser_x} ${laser_y} ${laser_z}" rpy="0 0 0"/>
+  </joint>
+
+  <gazebo reference="laser_link">
+    <sensor name="lidar" type="gpu_lidar">
+      <always_on>true</always_on>
+      <update_rate>10</update_rate>
+      <topic>scan</topic>
+      <gz_frame_id>laser_link</gz_frame_id>
+      <lidar>
+        <scan>
+          <horizontal>
+            <samples>360</samples>
+            <resolution>1</resolution>
+            <min_angle>-3.14159</min_angle>
+            <max_angle>3.14159</max_angle>
+          </horizontal>
+        </scan>
+        <range>
+          <min>0.12</min>
+          <max>12.0</max>
+          <resolution>0.01</resolution>
+        </range>
+        <noise>
+          <type>gaussian</type>
+          <mean>0.0</mean>
+          <stddev>0.01</stddev>
+        </noise>
+      </lidar>
+    </sensor>
+  </gazebo>
+
+  <!-- ==================== 6 轴机械臂 ==================== -->
   <link name="arm_base_link">
     <visual>
       <geometry><cylinder radius="0.05" length="0.02"/></geometry>
@@ -158,14 +303,226 @@
     <origin xyz="${arm_x} ${arm_y} ${arm_z}" rpy="0 0 0"/>
   </joint>
 
-  <!-- tool0 是末端执行器基准帧：M3 展开 arm_link_1..6 后，此占位 joint 会被真实链替换，
-       但 tool0 这个帧名保持不变，因此上层（感知/抓取）不会受影响。 -->
-  <link name="tool0"/>
-
-  <joint name="arm_to_tool0_placeholder" type="fixed">
+  <!-- 关节 1：底座回转（绕 z） -->
+  <link name="arm_link_1">
+    <visual>
+      <origin xyz="0 0 ${arm_link1_len / 2}"/>
+      <geometry><cylinder radius="${arm_radius}" length="${arm_link1_len}"/></geometry>
+      <material name="arm_white"/>
+    </visual>
+    <xacro:cylinder_inertia m="1.2" r="${arm_radius}" h="${arm_link1_len}"/>
+  </link>
+  <joint name="arm_joint_1" type="revolute">
     <parent link="arm_base_link"/>
-    <child link="tool0"/>
-    <origin xyz="0 0 ${tool0_placeholder_z}" rpy="0 0 0"/>
+    <child link="arm_link_1"/>
+    <origin xyz="0 0 0.02" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.05" upper="3.05" effort="40.0" velocity="2.0"/>
+    <dynamics damping="0.1" friction="0.05"/>
   </joint>
+
+  <!-- 关节 2：肩（绕 y） -->
+  <link name="arm_link_2">
+    <visual>
+      <origin xyz="0 0 ${arm_link2_len / 2}"/>
+      <geometry><cylinder radius="${arm_radius * 0.9}" length="${arm_link2_len}"/></geometry>
+      <material name="arm_white"/>
+    </visual>
+    <xacro:cylinder_inertia m="1.0" r="${arm_radius * 0.9}" h="${arm_link2_len}"/>
+  </link>
+  <joint name="arm_joint_2" type="revolute">
+    <parent link="arm_link_1"/>
+    <child link="arm_link_2"/>
+    <origin xyz="0 0 ${arm_link1_len}" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.75" upper="1.75" effort="40.0" velocity="2.0"/>
+    <dynamics damping="0.1" friction="0.05"/>
+  </joint>
+
+  <!-- 关节 3：肘（绕 y） -->
+  <link name="arm_link_3">
+    <visual>
+      <origin xyz="0 0 ${arm_link3_len / 2}"/>
+      <geometry><cylinder radius="${arm_radius * 0.8}" length="${arm_link3_len}"/></geometry>
+      <material name="arm_white"/>
+    </visual>
+    <xacro:cylinder_inertia m="0.8" r="${arm_radius * 0.8}" h="${arm_link3_len}"/>
+  </link>
+  <joint name="arm_joint_3" type="revolute">
+    <parent link="arm_link_2"/>
+    <child link="arm_link_3"/>
+    <origin xyz="0 0 ${arm_link2_len}" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.60" upper="2.60" effort="30.0" velocity="2.5"/>
+    <dynamics damping="0.1" friction="0.05"/>
+  </joint>
+
+  <!-- 关节 4：腕部回转（绕 z） -->
+  <link name="arm_link_4">
+    <visual>
+      <origin xyz="0 0 ${arm_link4_len / 2}"/>
+      <geometry><cylinder radius="${arm_radius * 0.6}" length="${arm_link4_len}"/></geometry>
+      <material name="arm_white"/>
+    </visual>
+    <xacro:cylinder_inertia m="0.4" r="${arm_radius * 0.6}" h="${arm_link4_len}"/>
+  </link>
+  <joint name="arm_joint_4" type="revolute">
+    <parent link="arm_link_3"/>
+    <child link="arm_link_4"/>
+    <origin xyz="0 0 ${arm_link3_len}" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.05" upper="3.05" effort="20.0" velocity="3.0"/>
+    <dynamics damping="0.05" friction="0.02"/>
+  </joint>
+
+  <!-- 关节 5：腕部俯仰（绕 y） -->
+  <link name="arm_link_5">
+    <visual>
+      <origin xyz="0 0 ${arm_link5_len / 2}"/>
+      <geometry><cylinder radius="${arm_radius * 0.5}" length="${arm_link5_len}"/></geometry>
+      <material name="arm_white"/>
+    </visual>
+    <xacro:cylinder_inertia m="0.3" r="${arm_radius * 0.5}" h="${arm_link5_len}"/>
+  </link>
+  <joint name="arm_joint_5" type="revolute">
+    <parent link="arm_link_4"/>
+    <child link="arm_link_5"/>
+    <origin xyz="0 0 ${arm_link4_len}" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.00" upper="2.00" effort="20.0" velocity="3.0"/>
+    <dynamics damping="0.05" friction="0.02"/>
+  </joint>
+
+  <!-- 关节 6：末端回转（绕 z） -->
+  <link name="arm_link_6">
+    <visual>
+      <origin xyz="0 0 ${arm_link6_len / 2}"/>
+      <geometry><cylinder radius="${arm_radius * 0.45}" length="${arm_link6_len}"/></geometry>
+      <material name="arm_white"/>
+    </visual>
+    <xacro:cylinder_inertia m="0.2" r="${arm_radius * 0.45}" h="${arm_link6_len}"/>
+  </link>
+  <joint name="arm_joint_6" type="revolute">
+    <parent link="arm_link_5"/>
+    <child link="arm_link_6"/>
+    <origin xyz="0 0 ${arm_link5_len}" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.05" upper="3.05" effort="10.0" velocity="3.0"/>
+    <dynamics damping="0.05" friction="0.02"/>
+  </joint>
+
+  <!-- tool0：末端执行器基准帧（M1 已约定此帧名，此处由真实链决定其位姿） -->
+  <link name="tool0"/>
+  <joint name="arm_to_tool0" type="fixed">
+    <parent link="arm_link_6"/>
+    <child link="tool0"/>
+    <origin xyz="0 0 ${arm_link6_len}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- ==================== 平行夹爪 ==================== -->
+  <link name="gripper_base_link">
+    <visual>
+      <geometry><box size="0.05 0.06 ${gripper_base_len}"/></geometry>
+      <material name="gripper_metal"/>
+    </visual>
+    <xacro:box_inertia m="0.25" x="0.05" y="0.06" z="${gripper_base_len}"/>
+  </link>
+
+  <joint name="gripper_base_joint" type="fixed">
+    <parent link="tool0"/>
+    <child link="gripper_base_link"/>
+    <origin xyz="0 0 ${gripper_base_len / 2}" rpy="0 0 0"/>
+  </joint>
+
+  <xacro:macro name="gripper_finger" params="name sign">
+    <link name="${name}_link">
+      <visual>
+        <origin xyz="0 0 ${gripper_finger_len / 2}"/>
+        <geometry><box size="0.012 0.03 ${gripper_finger_len}"/></geometry>
+        <material name="gripper_metal"/>
+      </visual>
+      <collision>
+        <origin xyz="0 0 ${gripper_finger_len / 2}"/>
+        <geometry><box size="0.012 0.03 ${gripper_finger_len}"/></geometry>
+      </collision>
+      <xacro:box_inertia m="0.06" x="0.012" y="0.03" z="${gripper_finger_len}"/>
+    </link>
+
+    <joint name="${name}_joint" type="prismatic">
+      <parent link="gripper_base_link"/>
+      <child link="${name}_link"/>
+      <origin xyz="0 ${sign * 0.03} ${gripper_base_len / 2}" rpy="0 0 0"/>
+      <axis xyz="0 1 0"/>
+      <limit lower="0.0" upper="${gripper_max_opening}" effort="25.0" velocity="0.15"/>
+      <dynamics damping="0.2" friction="0.1"/>
+    </joint>
+  </xacro:macro>
+
+  <!-- sign = -1 的指朝 +y 合拢；两个指一起动即可夹住/松开 -->
+  <xacro:gripper_finger name="gripper_left"  sign="-1"/>
+  <xacro:gripper_finger name="gripper_right" sign="1"/>
+
+  <!-- ==================== ros2_control ==================== -->
+  <ros2_control name="warehouse_robot_system" type="system">
+    <hardware>
+      <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+    </hardware>
+
+    <xacro:macro name="wheel_interface" params="name">
+      <joint name="${name}_wheel_joint">
+        <command_interface name="velocity"/>
+        <state_interface name="velocity"/>
+        <state_interface name="position"/>
+      </joint>
+    </xacro:macro>
+
+    <xacro:wheel_interface name="front_left"/>
+    <xacro:wheel_interface name="front_right"/>
+    <xacro:wheel_interface name="rear_left"/>
+    <xacro:wheel_interface name="rear_right"/>
+
+    <xacro:macro name="arm_interface" params="index">
+      <joint name="arm_joint_${index}">
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+    </xacro:macro>
+
+    <xacro:arm_interface index="1"/>
+    <xacro:arm_interface index="2"/>
+    <xacro:arm_interface index="3"/>
+    <xacro:arm_interface index="4"/>
+    <xacro:arm_interface index="5"/>
+    <xacro:arm_interface index="6"/>
+
+    <xacro:macro name="gripper_interface" params="name">
+      <joint name="${name}_joint">
+        <command_interface name="position"/>
+        <state_interface name="position"/>
+        <state_interface name="velocity"/>
+      </joint>
+    </xacro:macro>
+
+    <xacro:gripper_interface name="gripper_left"/>
+    <xacro:gripper_interface name="gripper_right"/>
+  </ros2_control>
+
+  <xacro:arg name="ros2_control_config" default="$(find warehouse_gazebo)/config/ros2_control.yaml"/>
+
+  <gazebo>
+    <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+      <parameters>$(arg ros2_control_config)</parameters>
+      <ros>
+        <remapping>/controller_manager/robot_description:=/robot_description</remapping>
+      </ros>
+    </plugin>
+  </gazebo>
+
+  <!-- 仿真里车身默认阻尼，避免"永不停下" -->
+  <gazebo reference="base_link">
+    <mu1>0.2</mu1>
+    <mu2>0.2</mu2>
+  </gazebo>
 
 </robot>
