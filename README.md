@@ -112,7 +112,14 @@ ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
 
 ## 里程碑
 
-详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M3 完成并验收通过** → 下一步 M4。
+详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M4 导航已跑通（定点成功）**；
+**遗留一项待补测**：0.5 m/s 限速只做了配置层面确认，运行期采样时机不当（在目标完成后才采样，读到 0）。
+
+M4 证据：`evidence/evidence-20260924-222629.txt`（构建 + 81 项测试全绿）、
+`evidence/nav-smoke-20260924-222914.log`（Nav2 六个生命周期节点 active；`NavigateToPose` SUCCEEDED；
+终点 (3.712, −0.133) vs 目标 (3.9, 0.0)，误差 **0.234 m**，优于 Nav2 默认 0.35 m 容差）。
+地图由 `tools/generate_map.py` 按 world 几何程序化生成（200×120 px @0.05 m/px）；
+Nav2 参数从官方默认派生（见 `config/nav2_params.README.md` 的改动明细）。
 
 M0 证据：`evidence/evidence-20260924-211212.txt`（8 包构建/测试全绿，4 个接口注册）。
 M1 证据：`evidence/evidence-20260924-212514.txt`（构建 + 5 个自定义接口 + 39 项测试全绿）、
