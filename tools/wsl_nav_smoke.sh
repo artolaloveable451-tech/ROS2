@@ -53,9 +53,9 @@ say "已启动（pid=$LAUNCH_PID），等待 Nav2 生命周期节点就绪，最
 READY=0
 for _ in $(seq 1 "$WAIT_SECONDS"); do
   sleep 2
-  if ros2 lifecycle get /controller_server 2>/dev/null | grep -qE '^[[:space:]]*active' \
-     && ros2 lifecycle get /amcl 2>/dev/null | grep -qE '^[[:space:]]*active' \
-     && ros2 lifecycle get /bt_navigator 2>/dev/null | grep -qE '^[[:space:]]*active'; then
+  if timeout 8 ros2 lifecycle get /controller_server 2>/dev/null | grep -qE '^[[:space:]]*active' \
+     && timeout 8 ros2 lifecycle get /amcl 2>/dev/null | grep -qE '^[[:space:]]*active' \
+     && timeout 8 ros2 lifecycle get /bt_navigator 2>/dev/null | grep -qE '^[[:space:]]*active'; then
     READY=1
     break
   fi
@@ -68,7 +68,7 @@ fi
 
 say "--- Nav2 生命周期状态 ---"
 for node in map_server amcl planner_server controller_server bt_navigator behavior_server; do
-  state=$(timeout 8 ros2 lifecycle get "/$node" 2>/dev/null | head -1)
+  state=$(timeout 8 timeout 8 ros2 lifecycle get "/$node" 2>/dev/null | head -1)
   say "  $node: ${state:-未知}"
 done
 
@@ -81,6 +81,9 @@ check "TF: map -> odom 可解析（AMCL 在工作）" \
 start_x=$(timeout 10 ros2 topic echo --once /odom --field pose.pose.position.x 2>/dev/null | head -1)
 say "起点 x=${start_x:-?}"
 
+# 限速必须在**导航过程中**采样：上一版是目标完成之后才采样，读到 0，等于没测
+timeout 400 ros2 topic echo /cmd_vel --field linear.x > "$EVID/nav-cmdvel-$TS.log" 2>&1 &
+VEL_PID=$!
 say "--- 发送 NavigateToPose 目标 ($GOAL_X, $GOAL_Y) ---"
 timeout 180 ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
   "{pose: {header: {frame_id: map}, pose: {position: {x: $GOAL_X, y: $GOAL_Y, z: 0.0}, \
@@ -106,13 +109,25 @@ if [ -n "$end_x" ] && [ -n "$end_y" ]; then
 fi
 
 # 限速检查：全程采样 /cmd_vel，任何时刻线速度都不得超过 0.5 m/s（含 10% 容差）
-say "--- 限速采样（3 s）---"
-max_v=$(timeout 12 ros2 topic echo /cmd_vel --field linear.x 2>/dev/null | head -40 | \
-        awk 'BEGIN{m=0} {if ($1+0>m) m=$1+0} END{print m}')
-say "  采样到的最大 |linear.x| = ${max_v:-0}"
+say "--- 限速统计（导航全程后台采样）---"
+kill "$VEL_PID" 2>/dev/null
+SAMPLES=$(grep -c . "$EVID/nav-cmdvel-$TS.log" 2>/dev/null || echo 0)
+max_v=$(awk 'BEGIN{m=0} {v=$1+0; if (v<0) v=-v; if (v>m) m=v} END{printf "%.3f", m}' "$EVID/nav-cmdvel-$TS.log" 2>/dev/null)
+say "  导航期间采样 $SAMPLES 条，最大 |linear.x| = ${max_v:-0}"
+if [ "${SAMPLES:-0}" -lt 20 ]; then
+  say "FAIL  采样量不足(${SAMPLES:-0} 条)，限速验收无效（不算通过）"
+  FAIL=$((FAIL + 1))
+fi
 if [ -n "$max_v" ]; then
   if awk -v m="$max_v" 'BEGIN{exit !(m <= 0.55)}'; then
     say "PASS  线速度未超过 0.5 m/s（10% 容差）"
+    # 只有"没超限"是不够的：PDF §4 要求以 0.5 m/s 行驶，跑不到同样算不达标
+    if awk -v m="$max_v" 'BEGIN{exit !(m >= 0.35)}'; then
+      say "PASS  巡航速度达到要求区间（峰值 ${max_v} m/s，目标 0.5）"
+    else
+      say "FAIL  巡航速度偏低（峰值 ${max_v} < 0.35），未满足 0.5 m/s 行驶要求"
+      FAIL=$((FAIL + 1))
+    fi
   else
     say "FAIL  线速度超过限制: $max_v"
     FAIL=$((FAIL + 1))
