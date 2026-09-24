@@ -1,0 +1,47 @@
+# warehouse_imu 参数（PDF §3）
+#
+# 标定与量程都放在这里：换硬件只改这个文件，不改代码。
+# 注意 lsb 值是"每个原始计数对应的物理量"，与 IMU 手册上的量程一一对应。
+
+/imu_node:
+  ros__parameters:
+    # ---- 链路 ----
+    port: /dev/ttyUSB0
+    baudrate: 115200
+    read_timeout: 0.2
+    reconnect_interval_s: 2.0
+
+    # ---- 数据来源：true = 内置 mock（无硬件也能跑通全链路）----
+    mock: false
+    mock_rate_hz: 100.0
+    mock_checksum_error_every: 0   # 每 N 帧破坏一次校验和（压测重同步逻辑）
+    mock_drop_every: 0             # 每 N 帧丢一帧（模拟丢包/断流）
+    mock_seed: 20260924
+
+    # ---- 消息语义 ----
+    frame_id: imu_link
+    publish_raw: true              # 是否同时发布 /imu/data_raw
+
+    # ---- 时间戳 ----
+    # monotonic：锚定启动挂钟 + 单调时钟推进（默认）。能抵御系统时钟回跳——
+    #   WSL2 上实测到过一次 -1.1268 s 的回跳（301 帧里 1 次），常规"回退就 +1ns"会让时间戳冻住。
+    # ros_clock：直接用 ROS 时钟；use_sim_time=true 时节点会自动切到这个（仿真时间必须来自 /clock）。
+    timestamp_source: monotonic
+    clock_skew_warn_s: 0.1          # 与 ROS 时钟偏差超过此值就在诊断里报 WARN
+
+    # ---- 协方差（方差，非标准差；单位：rad^2 / (rad/s)^2 / (m/s^2)^2）----
+    # 这些数值来自数据手册的噪声密度换算，属于"工程默认值"，
+    # 真机标定后必须回填，否则 EKF 的权重会失真。
+    orientation_covariance_diagonal: [0.001, 0.001, 0.001]
+    angular_velocity_covariance_diagonal: [0.0004, 0.0004, 0.0004]
+    linear_acceleration_covariance_diagonal: [0.02, 0.02, 0.02]
+
+    # ---- 量程换算（LSB）----
+    accel_lsb_g: 0.00048828125      # 1/2048 g  -> ±16 g 量程
+    gyro_lsb_dps: 0.0609756097561   # 1/16.4 deg/s -> ±2000 deg/s 量程
+    quat_lsb: 3.0517578125e-05      # 1/32768
+    temperature_lsb_c: 0.01
+
+    # ---- 健康监控 ----
+    stale_timeout_s: 0.5           # 超过这么久没有有效帧就报 WARN
+    diagnostics_period_s: 1.0

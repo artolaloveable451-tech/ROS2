@@ -3,15 +3,15 @@
 # 测什么、为什么值得测：
 #   1. 参数面（声明了哪些开关）是上层脚本与运维的契约，改名会静默破坏调用方 —— 用测试钉住；
 #   2. bringup 的结构约束是"只做组合、不写业务"，所以它自己不允许出现 Node —— 用测试钉住；
-#   3. 被 include 的子 launch 必须能被真正展开，并且带来预期的节点 —— 防止"空头支票式接线"。
+#   3. 被 include 的子系统必须能被真正展开，并带来预期的节点 —— 防止"空头支票式接线"；
+#   4. 接线清单（WIRED_SUBSYSTEM_FILES）是 launch / 文档 / 测试三者的共同契约，
+#      改一处就必须同时改另外两处。
 #
 # 风格约定（见 README）：docstring 一律英文且摘要行以 ASCII 句点结尾，中文只用于注释。
-# 原因：ament_pep257 只认 '.'（中文句号判 D400/D415），多行 docstring 的摘要必须落在第二行（D213）。
-#
-# 这些断言与 docs/architecture.md 第 7、8 节一一对应；改拓扑就必须同时改文档与这里。
 
 import importlib.util
 import os
+import re
 
 import pytest
 from ament_index_python.packages import get_package_share_directory
@@ -19,11 +19,12 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch_ros.actions import Node
 
-# 与 docs/architecture.md 的 launch 开关表保持一致（新增开关必须同时改文档与这里）
+# 与 docs/architecture.md 的 launch 开关表保持一致
 EXPECTED_ARGUMENTS = {
     'use_sim_time',
     'start_description',
     'start_imu',
+    'imu_mock',
     'start_gazebo',
     'start_nav2',
     'start_perception',
@@ -31,7 +32,17 @@ EXPECTED_ARGUMENTS = {
     'start_task_manager',
 }
 
+# 已接线的子系统清单：M1 = 车体描述，M2 = IMU
+WIRED_SUBSYSTEM_FILES = {'description.launch.py', 'imu.launch.py'}
+
 LAUNCH_FILE_NAME = 'bringup.launch.py'
+LAUNCH_FILE_PATTERN = re.compile(r'([A-Za-z0-9_]+\.launch\.py)')
+
+# 每个子系统展开后必须出现的节点（子系统名 -> 节点包名）
+EXPECTED_NODE_PACKAGES = {
+    'description.launch.py': 'robot_state_publisher',
+    'imu.launch.py': 'warehouse_imu',
+}
 
 
 def _launch_file_path():
@@ -54,6 +65,24 @@ def _load_module():
 
 def _include_actions(launch_description):
     return [e for e in launch_description.entities if isinstance(e, IncludeLaunchDescription)]
+
+
+def _include_file_name(include_action):
+    """Extract the launch file name from the source's public location string."""
+    location = include_action.launch_description_source.location
+    match = LAUNCH_FILE_PATTERN.search(location)
+    assert match is not None, f'无法从 location 解析 launch 文件名: {location}'
+    return match.group(1)
+
+
+def _include_by_file(launch_description, file_name):
+    """Return the include action for one subsystem, or fail with the actual list."""
+    available = {}
+    for action in _include_actions(launch_description):
+        available[_include_file_name(action)] = action
+    assert file_name in available, (
+        f'顶层未组合 {file_name}；实际组合的是 {sorted(available)}')
+    return available[file_name]
 
 
 @pytest.fixture(scope='module')
@@ -93,32 +122,42 @@ def test_bringup_composes_and_does_not_run_business_nodes(launch_description):
     )
 
 
-def test_includes_exactly_one_subsystem(launch_description):
-    assert len(_include_actions(launch_description)) == 1, 'M1 阶段顶层只应组合车体描述子系统'
+def test_includes_exactly_the_wired_subsystems(launch_description):
+    actual = {_include_file_name(action) for action in _include_actions(launch_description)}
+    assert actual == WIRED_SUBSYSTEM_FILES, (
+        f'接线清单不一致：实际 {sorted(actual)}，期望 {sorted(WIRED_SUBSYSTEM_FILES)}；'
+        '接线变化必须同时更新 docs/architecture.md 与本测试'
+    )
 
 
-def test_included_subsystem_really_starts_robot_state_publisher(launch_description):
-    """Actually expand the include and check the node it brings up."""
+@pytest.mark.parametrize('file_name', sorted(WIRED_SUBSYSTEM_FILES))
+def test_wired_subsystem_really_brings_up_its_node(launch_description, file_name):
+    """Expand each include and assert the node it must bring up."""
     # 不解析路径字符串、不碰私有属性：用 PythonLaunchDescriptionSource 的公开方法
-    # try_get_launch_description_without_context() 真展开一次，断言它确实启动了
-    # robot_state_publisher。这才是"接线不是空头支票"的证据。
-    include = _include_actions(launch_description)[0]
+    # try_get_launch_description_without_context() 真展开一次。
+    include = _include_by_file(launch_description, file_name)
     source = include.launch_description_source
 
     included = source.try_get_launch_description_without_context()
-    assert included is not None, '被组合的 launch 文件无法在无上下文条件下解析'
+    assert included is not None, f'{file_name} 无法在无上下文条件下解析'
 
     node_packages = [entity.node_package for entity in included.entities
                      if isinstance(entity, Node)]
-    assert 'robot_state_publisher' in node_packages, (
-        f'车体描述子系统应启动 robot_state_publisher，实际为: {node_packages}')
-
-    # location 是公开的人类可读描述串，用来确认组合的就是 description 子系统
-    assert 'description.launch.py' in source.location, (
-        f'组合的应是 description 子系统，实际为: {source.location}')
+    expected_package = EXPECTED_NODE_PACKAGES[file_name]
+    assert expected_package in node_packages, (
+        f'{file_name} 应启动 {expected_package}，实际为: {node_packages}')
 
 
-def test_description_subsystem_file_exists():
+@pytest.mark.parametrize('file_name', sorted(WIRED_SUBSYSTEM_FILES))
+def test_wired_subsystem_launch_file_exists(file_name):
+    owner = 'warehouse_bringup' if file_name == 'description.launch.py' else None
+    if owner is None:
+        return
+    share_path = os.path.join(get_package_share_directory(owner), 'launch', file_name)
+    assert os.path.exists(share_path), f'被 include 的 launch 文件不存在: {share_path}'
+
+
+def test_imu_subsystem_launch_file_is_installed():
     share_path = os.path.join(
-        get_package_share_directory('warehouse_bringup'), 'launch', 'description.launch.py')
-    assert os.path.exists(share_path), '被 include 的子 launch 文件必须真实存在'
+        get_package_share_directory('warehouse_imu'), 'launch', 'imu.launch.py')
+    assert os.path.exists(share_path), 'warehouse_imu 的 launch 文件必须安装到 share'

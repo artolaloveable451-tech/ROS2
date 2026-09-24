@@ -1,3 +1,5 @@
+from glob import glob
+
 from setuptools import find_packages, setup
 
 package_name = 'warehouse_imu'
@@ -9,20 +11,19 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/config', glob('config/*.yaml')),
+        ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
     maintainer='warehouse-robot-dev',
     maintainer_email='dev@example.com',
-    description='串口 IMU 数据接入与发布（PDF §3）：协议解析、时间戳与协方差、断线重连、mock 串口驱动',
+    description='Serial IMU ingest for the warehouse robot (PDF section 3).',
     license='MIT',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            # 节点入口按里程碑补齐：
-            #   M2 -> warehouse_imu     : imu_node = warehouse_imu.imu_node:main
-            #   M5 -> warehouse_perception : object_perception_node = ...
-            #   M8 -> warehouse_task_manager : task_manager_node = ...
+            'imu_node = warehouse_imu.imu_node:main',
         ],
     },
 )

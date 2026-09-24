@@ -1,4 +1,4 @@
-# 架构与通信拓扑（M1 交付物 · 权威契约）
+# 架构与通信拓扑（权威契约）
 
 本文是**接口与拓扑的唯一权威定义**。代码与本文不一致时，先改本文再改代码——不允许"代码里悄悄多一个话题"。
 
@@ -71,7 +71,7 @@ QoS 约定：`S` = `rclcpp::SensorDataQoS`（BEST_EFFORT，深度 5）；`R` = R
 | `/robot_description` | `std_msgs/String` | robot_state_publisher → rviz/move_group | T | URDF 全文 |
 | `/joint_states` | `sensor_msgs/JointState` | 仿真控制器 / 真机驱动 → robot_state_publisher | R | 关节位置（M3 起有非固定关节） |
 | `/imu/data_raw` | `sensor_msgs/Imu` | imu_node → ekf | S | 原始 IMU（已带标定后的协方差） |
-| `/imu/data` | `sensor_msgs/Imu` | imu_node（滤波后）→ ekf/上层 | S | 可选；M2 决定是否内置滤波 |
+| `/imu/data` | `sensor_msgs/Imu` | imu_node → ekf/上层 | S | 设备端解算的姿态（四元数）+ 角速度 + 加速度；姿态无效时 `orientation_covariance[0] = -1` |
 | `/wheel_states` | `sensor_msgs/JointState` | 仿真控制器 / 真机驱动 → wheel_kinematics | R | 四轮角度与角速度 |
 | `/cmd_vel` | `geometry_msgs/Twist` | Nav2 / teleop → wheel_kinematics | R | 车体速度指令（麦轮含 y 分量） |
 | `/wheel_velocity_cmd` | `std_msgs/Float64MultiArray` | wheel_kinematics → ros2_control | R | 四轮目标角速度（仿真与真机同一接口） |
@@ -86,10 +86,22 @@ QoS 约定：`S` = `rclcpp::SensorDataQoS`（BEST_EFFORT，深度 5）；`R` = R
 | `/gripper/command` | `control_msgs/GripperCommand` | manipulation → ros2_control | R | 夹爪开合指令 |
 | `/gripper/state` | `control_msgs/JointControllerState` | ros2_control → manipulation | R | 夹爪位置/力矩反馈（§8 判打滑的数据源） |
 | `/task_state` | `warehouse_msgs/TaskState` | task_manager → 上位机/监控 | R | 任务状态机对外状态 |
-| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | 各节点 → 监控 | R | 自检与故障上报（M7 强化） |
+| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | 各节点 → 监控 | R | 自检与故障上报（M2 起 imu_node 已发布：链路、帧计数、校验和错误、重连次数、帧龄；M7 扩展） |
 | `/tf`、`/tf_static` | `tf2_msgs/TFMessage` | 见 §5 | `/tf` R；`/tf_static` T | 坐标变换 |
 
 **命名约定**：话题一律小写下划线；节点内私有参数用 `~/`；不使用全局命名空间污染（如 `/data`）。
+
+**IMU 串口协议（M2 定稿）**：默认使用自定义二进制帧 `WAREHOUSE_IMU_V1`——`0xAA55` 帧头 +
+负载长度 + 消息类型 + 校验和，22 字节负载（加速度 int16×3、角速度 int16×3、四元数 int16×4、
+温度 int16，全部小端）。量程 LSB 与协方差全部走参数（`warehouse_imu/config/imu.yaml`），
+**解析器可整体替换**：换硬件只改解析器与参数，节点与上层逻辑不动。
+格式细节见 `warehouse_imu/imu_protocol.py` 顶部注释。
+
+**时间戳策略（M2 定稿）**：默认 `timestamp_source: monotonic` —— 把时间锚定在启动瞬间的挂钟时间，
+再用单调时钟推进。原因是实测到一个真实缺陷：WSL2 上系统时钟会向后跳
+（301 帧里出现 1 次 **-1.1268 s**），而"回退就 +1ns"的常规兜底会让时间戳实际冻住一秒多，更糟。
+`use_sim_time=true` 时节点自动切到 ROS 时钟（仿真时间必须来自 `/clock`）。
+诊断里的 `clock_skew_ms` 用于观测这一偏差。
 
 ---
 
@@ -182,9 +194,10 @@ IDLE → ACCEPTED → NAV_TO_SHELF → SEARCHING → ALIGNING → GRASPING
 | 编号 | 待定内容 | 现状与倾向 |
 | --- | --- | --- |
 | **D1** | 底盘抽象层（麦轮运动学 + 里程计）**放哪个包** | 目标固定的 8 包里没有"底盘"包。暂放在 `warehouse_bringup` 内独立子模块，并在 README 说明；若要更干净，建议向用户申请新增第 9 个包 `warehouse_base` |
-| **D2** | IMU 是否在节点内做姿态滤波（`/imu/data`）还是交给 `imu_filter_madgwick` | 倾向节点内只做标定与量程换算，滤波交给专门节点；M2 定稿 |
+| **D2** | ~~IMU 是否在节点内做姿态滤波~~ **已定稿（M2）** | 节点只做协议解析、量程换算与语义区分：`/imu/data` 带设备四元数、`/imu/data_raw` 以 `orientation_covariance[0] = -1` 明确标注"无姿态"；滤波交给外部节点（robot_localization / imu_filter_madgwick） |
 | **D3** | 2D 激光是仿真真雷达还是从深度图投影生成 | 倾向仿真放真雷达（更接近真机），M3 定稿 |
 | **D4** | WMS 指令是"ROS 服务"还是"MQTT/HTTP 网关" | 倾向先 ROS 服务（可测、无额外依赖），网关作为可选前端；M8 定稿 |
+| **D5** | 系统时钟跳变时，IMU 的单调时间戳与其它节点的 ROS 时间戳如何对齐 | M2 实测 WSL2 系统时钟回跳 -1.1268 s；当前策略保证 IMU **自身单调**并在诊断报 `clock_skew_ms`。**M3 接入 EKF 时必须定稿**（多传感器必须同一时间基） |
 
 ---
 

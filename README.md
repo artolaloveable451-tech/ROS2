@@ -70,6 +70,28 @@ WSL 侧改动会被覆盖。要改就先 `down` 回传，或在镜像侧改。
 > 注意：`smoke.ps1` 在 WSL 内跑的是 `~/ros2_ws/tools/wsl_smoke_test.sh`。改过验收脚本后必须先
 > `build` 或 `up` 同步，否则跑的是**旧副本**，你会拿到一个已经修好的假失败（这个坑踩过一次）。
 
+## IMU 感知（M2，PDF §3）
+
+```bash
+# 无硬件全链路自测（内置 mock 字节流）
+ros2 launch warehouse_bringup bringup.launch.py start_imu:=true imu_mock:=true
+# 真机串口
+ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
+```
+
+| 项 | 说明 |
+| --- | --- |
+| 协议 | 自定义 `WAREHOUSE_IMU_V1` 二进制帧（格式见 `warehouse_imu/imu_protocol.py` 顶部注释），**解析器可整体替换**，换硬件不动上层 |
+| 话题 | `/imu/data`（设备四元数 + 角速度 + 加速度）、`/imu/data_raw`（用 `orientation_covariance[0] = -1` 标注"无姿态"）、`/diagnostics` |
+| 参数 | `warehouse_imu/config/imu.yaml`：量程 LSB、协方差、mock 开关与故障注入、时间戳源 |
+| 时间戳 | 默认 `timestamp_source: monotonic`（挂钟锚定 + 单调推进），免疫系统时钟回跳；`use_sim_time=true` 时自动改走 `/clock` |
+| 运行期验收 | `tools/imu_check.py`：频率 / 语义 / NaN / 时间戳单调性与挂钟偏差 / 诊断级别 |
+
+分层（前三层都是纯逻辑，可脱离硬件测试）：
+`imu_protocol`（字节 ↔ 样本）→ `imu_conversions`（样本 ↔ ROS 消息）→ `imu_transport`（真串口 / mock，含故障注入）→ `imu_node`（ROS 接线）。
+
+测试里有一条用 **pty 伪终端**跑真实 pyserial 读取路径——真串口在开发机上不存在，但"串口读取代码没被测过"是不能接受的。
+
 ## 代码风格约定（踩过 pep257 的坑之后定下的）
 
 | 项 | 约定 | 原因 |
@@ -90,11 +112,13 @@ WSL 侧改动会被覆盖。要改就先 `down` 回传，或在镜像侧改。
 
 ## 里程碑
 
-详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M1 完成并验收通过** → 下一步 M2。
+详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M2 完成并验收通过** → 下一步 M3。
 
 M0 证据：`evidence/evidence-20260924-211212.txt`（8 包构建/测试全绿，4 个接口注册）。
 M1 证据：`evidence/evidence-20260924-212514.txt`（构建 + 5 个自定义接口 + 39 项测试全绿）、
 `evidence/smoke-20260924-212756.log`（运行期：节点/话题/三条 TF 链全部连通）。
+M2 证据：`evidence/evidence-20260924-214227.txt`（构建 + 75 项测试全绿，含 pty 真串口路径）、
+`evidence/smoke-20260924-214324.log`（运行期：IMU 100 Hz、accel.z≈9.8、四元数范数 1.0、诊断正常）。
 
 > 本机注意：PowerShell 是 **5.1**（没有 pwsh 7），且执行策略为 Restricted，
 > 所以脚本用 `powershell -ExecutionPolicy Bypass -File` 调用；`sync.ps1` 以 **UTF-8 BOM** 保存，

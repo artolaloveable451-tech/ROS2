@@ -27,8 +27,20 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('start_description')),
     )
 
+    # IMU 感知（M2）：imu_mock 让"没有硬件"也能跑通全链路
+    imu = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution([FindPackageShare('warehouse_imu'), 'launch', 'imu.launch.py'])
+        ]),
+        launch_arguments={
+            'use_sim_time': use_sim_time,
+            'mock': LaunchConfiguration('imu_mock'),
+        }.items(),
+        condition=IfCondition(LaunchConfiguration('start_imu')),
+    )
+
     # 以下子系统的开关在 M1 就固定下来（契约先行），接线按里程碑推进：
-    #   M2  start_imu            -> warehouse_imu/launch/imu.launch.py
+    #   M2  start_imu            -> warehouse_imu/launch/imu.launch.py（已接线）
     #   M3  start_gazebo         -> warehouse_gazebo/launch/sim.launch.py（含 ros_gz 桥接与控制器）
     #   M4  start_nav2           -> warehouse_bringup/launch/nav2.launch.py
     #   M5  start_perception     -> warehouse_perception/launch/perception.launch.py
@@ -46,6 +58,9 @@ def generate_launch_description():
             'start_imu', default_value='false',
             description='[M2] 启动 IMU 节点'),
         DeclareLaunchArgument(
+            'imu_mock', default_value='false',
+            description='[M2] IMU 使用内置 mock 字节流（无硬件联调用）'),
+        DeclareLaunchArgument(
             'start_gazebo', default_value='false',
             description='[M3] 启动 Gazebo 仿真、桥接与 ros2_control'),
         DeclareLaunchArgument(
@@ -62,4 +77,4 @@ def generate_launch_description():
             description='[M8] 启动任务调度节点'),
     ]
 
-    return LaunchDescription(declared_arguments + [description])
+    return LaunchDescription(declared_arguments + [description, imu])
