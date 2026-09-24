@@ -1,0 +1,30 @@
+# WMS 指令提交接口（PDF §9）：上位机/仓库管理系统 → Task Manager
+#
+# 设计说明：
+#   - 一个服务承载三种指令，而不是三个服务：调用方（WMS 网关）只有一条通路，
+#     新增指令类型不需要改接口集合；
+#   - FETCH 时 task_id 留空，由服务端生成并回传；CANCEL/STATUS 必须带上 task_id；
+#   - accepted=false 一律伴随 error_code 与 message，调用方不需要解析文本。
+
+# --- Request ---
+string command          # FETCH（取箱并送达）/ CANCEL（取消任务）/ STATUS（查询）
+string source_shelf     # 取货货架，如 "A3"；FETCH 必填
+string dest_station     # 送达工位，如 "packing_station"；空 = 就地放下
+string box_label        # 目标箱标签，如 "blue_tote"；空 = 任意
+string task_id          # FETCH 留空；CANCEL/STATUS 必填
+uint8 priority          # 0 = 普通，1 = 高优先级（插队）
+
+---
+# --- Response ---
+bool accepted
+string task_id          # FETCH 成功时为新生成的任务号
+string message          # 人可读说明
+uint8 error_code
+
+uint8 ERROR_NONE=0
+uint8 ERROR_INVALID_COMMAND=1
+uint8 ERROR_BUSY=2
+uint8 ERROR_UNKNOWN_TASK=3
+uint8 ERROR_NO_SHELF=4
+uint8 ERROR_REJECTED=5
+uint8 ERROR_ALREADY_ACTIVE=6

@@ -1,0 +1,171 @@
+<?xml version="1.0"?>
+<!--
+  warehouse_robot 车体描述 —— M1 阶段只落地「帧骨架 + 几何属性」。
+
+  本文件是车体几何的**单一真源**：Nav2 的 footprint、相机安装位姿、仿真模型、
+  MoveIt 的 SRDF 都从这里取数，改这里就能全链路一致。
+
+  M1 范围（已落地）：
+    - 公制属性集中定义（底盘尺寸、轮径轮距、各传感器/机械臂安装偏移）
+    - base_footprint → base_link → {imu_link, camera_link→camera_optical_frame, arm_base_link→tool0}
+    - 四轮与 6 轴臂的**帧名**已在此约定，M3 把它们展开为非固定关节链
+
+  M3 会在此基础上追加（不重写本文件的结构）：
+    - 4 个麦轮 link 与 continuous joint、激光雷达 laser_link
+    - 6 轴臂的 arm_link_1..6 链与夹爪 gripper_left/right_link
+    - Gazebo 标签（惯性、碰撞材质、传感器插件、ros2_control 标签）
+-->
+<robot name="warehouse_robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!-- ==================== 几何属性（单位：m / rad） ==================== -->
+
+  <!-- 底盘 -->
+  <xacro:property name="chassis_length" value="0.55"/>
+  <xacro:property name="chassis_width"  value="0.45"/>
+  <xacro:property name="chassis_height" value="0.18"/>
+  <xacro:property name="chassis_mass"   value="22.0"/>
+  <!-- base_link 取在轮轴高度（底盘几何中心），base_footprint 在地面 -->
+  <xacro:property name="base_link_z"    value="0.10"/>
+
+  <!-- 麦轮（M3 使用；此处定义以便全工程共用同一组参数） -->
+  <xacro:property name="wheel_radius"     value="0.075"/>
+  <xacro:property name="wheel_width"      value="0.040"/>
+  <xacro:property name="wheel_base_x"     value="0.35"/>   <!-- 前后轮距（同侧） -->
+  <xacro:property name="wheel_base_y"     value="0.32"/>   <!-- 左右轮距 -->
+  <xacro:property name="wheel_mass"       value="1.2"/>
+
+  <!-- IMU：装在底盘中心上方，靠近旋转中心以减小离心影响 -->
+  <xacro:property name="imu_x" value="0.00"/>
+  <xacro:property name="imu_y" value="0.00"/>
+  <xacro:property name="imu_z" value="0.05"/>
+
+  <!-- RGB-D 相机：车体前部，俯角向下看货架中层 -->
+  <xacro:property name="camera_x"    value="0.20"/>
+  <xacro:property name="camera_y"    value="0.00"/>
+  <xacro:property name="camera_z"    value="0.30"/>
+  <xacro:property name="camera_pitch" value="-0.15"/>
+
+  <!-- 6 轴臂：底盘上表面偏后，给前方相机留视野 -->
+  <xacro:property name="arm_x" value="-0.10"/>
+  <xacro:property name="arm_y" value="0.00"/>
+  <xacro:property name="arm_z" value="0.09"/>
+  <!-- tool0：M1 只是占位高度，M3 展开 6 轴链后由正运动学决定 -->
+  <xacro:property name="tool0_placeholder_z" value="0.30"/>
+
+  <!-- 激光雷达（M3 加入 link 与 joint，此处先约定安装位） -->
+  <xacro:property name="laser_x" value="0.16"/>
+  <xacro:property name="laser_y" value="0.00"/>
+  <xacro:property name="laser_z" value="0.34"/>
+
+  <!-- ==================== 惯性辅助宏 ==================== -->
+  <xacro:macro name="box_inertia" params="m x y z">
+    <inertial>
+      <mass value="${m}"/>
+      <inertia ixx="${m * (y * y + z * z) / 12.0}" ixy="0.0" ixz="0.0"
+               iyy="${m * (x * x + z * z) / 12.0}" iyz="0.0"
+               izz="${m * (x * x + y * y) / 12.0}"/>
+    </inertial>
+  </xacro:macro>
+
+  <xacro:macro name="cylinder_inertia" params="m r h">
+    <inertial>
+      <mass value="${m}"/>
+      <inertia ixx="${m * (3 * r * r + h * h) / 12.0}" ixy="0.0" ixz="0.0"
+               iyy="${m * (3 * r * r + h * h) / 12.0}" iyz="0.0"
+               izz="${m * r * r / 2.0}"/>
+    </inertial>
+  </xacro:macro>
+
+  <!-- ==================== 材质 ==================== -->
+  <material name="chassis_grey"><color rgba="0.35 0.38 0.42 1.0"/></material>
+  <material name="sensor_black"><color rgba="0.10 0.10 0.12 1.0"/></material>
+  <material name="arm_white"><color rgba="0.90 0.90 0.92 1.0"/></material>
+
+  <!-- ==================== 基座 ==================== -->
+  <link name="base_footprint"/>
+
+  <joint name="base_footprint_to_base_link" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 ${base_link_z}" rpy="0 0 0"/>
+  </joint>
+
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 ${chassis_height / 2}" rpy="0 0 0"/>
+      <geometry><box size="${chassis_length} ${chassis_width} ${chassis_height}"/></geometry>
+      <material name="chassis_grey"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 ${chassis_height / 2}" rpy="0 0 0"/>
+      <geometry><box size="${chassis_length} ${chassis_width} ${chassis_height}"/></geometry>
+    </collision>
+    <xacro:box_inertia m="${chassis_mass}" x="${chassis_length}" y="${chassis_width}" z="${chassis_height}"/>
+  </link>
+
+  <!-- ==================== IMU ==================== -->
+  <link name="imu_link">
+    <visual>
+      <geometry><box size="0.04 0.04 0.01"/></geometry>
+      <material name="sensor_black"/>
+    </visual>
+    <xacro:box_inertia m="0.05" x="0.04" y="0.04" z="0.01"/>
+  </link>
+
+  <joint name="imu_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="${imu_x} ${imu_y} ${imu_z}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- ==================== RGB-D 相机 ==================== -->
+  <!-- camera_link 遵守机体约定：x 前、y 左、z 上 -->
+  <link name="camera_link">
+    <visual>
+      <geometry><box size="0.09 0.025 0.025"/></geometry>
+      <material name="sensor_black"/>
+    </visual>
+    <xacro:box_inertia m="0.08" x="0.09" y="0.025" z="0.025"/>
+  </link>
+
+  <joint name="camera_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="camera_link"/>
+    <origin xyz="${camera_x} ${camera_y} ${camera_z}" rpy="0 ${camera_pitch} 0"/>
+  </joint>
+
+  <!-- camera_optical_frame 遵守光学约定：x 右、y 下、z 前（REP 103） -->
+  <link name="camera_optical_frame"/>
+
+  <joint name="camera_optical_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
+  </joint>
+
+  <!-- ==================== 机械臂安装面（6 轴链在 M3/M6 展开） ==================== -->
+  <link name="arm_base_link">
+    <visual>
+      <geometry><cylinder radius="0.05" length="0.02"/></geometry>
+      <material name="arm_white"/>
+    </visual>
+    <xacro:cylinder_inertia m="0.30" r="0.05" h="0.02"/>
+  </link>
+
+  <joint name="arm_base_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="arm_base_link"/>
+    <origin xyz="${arm_x} ${arm_y} ${arm_z}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- tool0 是末端执行器基准帧：M3 展开 arm_link_1..6 后，此占位 joint 会被真实链替换，
+       但 tool0 这个帧名保持不变，因此上层（感知/抓取）不会受影响。 -->
+  <link name="tool0"/>
+
+  <joint name="arm_to_tool0_placeholder" type="fixed">
+    <parent link="arm_base_link"/>
+    <child link="tool0"/>
+    <origin xyz="0 0 ${tool0_placeholder_z}" rpy="0 0 0"/>
+  </joint>
+
+</robot>

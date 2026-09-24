@@ -149,7 +149,12 @@ bash "$WS/tools/wsl_git_sync.sh" '__MSG__'
 $script = switch ($Action) {
     'up'    { $UpTemplate.Replace('__MIRROR__', $MirrorWsl).Replace('__WS__', $Ws) }
     'down'  { $DownTemplate.Replace('__MIRROR__', $MirrorWsl).Replace('__WS__', $Ws) }
-    'build' { $UpTemplate.Replace('__MIRROR__', $MirrorWsl).Replace('__WS__', $Ws) + [Environment]::NewLine + $BuildTemplate.Replace('__WS__', $Ws) }
+    'build' {
+        # 先做镜像侧风格预检：本地秒级能抓到的问题，不值得花一次全量构建去发现
+        & (Join-Path $PSScriptRoot 'style_check.ps1')
+        if ($LASTEXITCODE -ne 0) { throw '风格预检未通过，构建已中止' }
+        $UpTemplate.Replace('__MIRROR__', $MirrorWsl).Replace('__WS__', $Ws) + [Environment]::NewLine + $BuildTemplate.Replace('__WS__', $Ws)
+    }
     'git'   { $GitTemplate.Replace('__WS__', $Ws).Replace('__MSG__', $Message.Replace("'", "'\''")) }
 }
 

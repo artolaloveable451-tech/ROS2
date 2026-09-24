@@ -48,6 +48,7 @@ powershell -ExecutionPolicy Bypass -File tools\sync.ps1 up      # 镜像 -> WSL�
 powershell -ExecutionPolicy Bypass -File tools\sync.ps1 build   # up + 在 WSL 内 colcon build/test 并采集证据
 powershell -ExecutionPolicy Bypass -File tools\sync.ps1 git "M0 基建"   # 在 WSL 内 git 提交并打印日志
 powershell -ExecutionPolicy Bypass -File tools\sync.ps1 down    # WSL -> 镜像（源码 + evidence/ + GIT_LOG.txt）
+powershell -ExecutionPolicy Bypass -File tools\smoke.ps1        # 运行期连通性验收：真起 launch，查节点/话题/TF
 ```
 
 **约定**：不要在 WSL 里手工修改 `src/warehouse_robot` 下的源文件——`up` 带 `--delete`，
@@ -58,6 +59,43 @@ WSL 侧改动会被覆盖。要改就先 `down` 回传，或在镜像侧改。
 每个里程碑必须给出「命令 / 期望输出 / 实际输出」三段证据，`colcon build` 与 `colcon test`
 全绿才算通过，通过后才进入下一个里程碑。证据落在 `~/ros2_ws/evidence/`（构建后由 `down` 回传）。
 
+构建验证与运行验证是两件事，分开做：
+
+| 脚本 | 证明什么 |
+| --- | --- |
+| `tools/sync.ps1 build` | 能编译、lint 通过、单元测试通过（构建前会先跑 `style_check.ps1`，不通就中止） |
+| `tools/smoke.ps1` | 进程真的跑起来后，节点 / 话题 / TF 真的连上了 |
+| `tools/style_check.ps1` | 秒级本地预检：docstring 规则（D400/D415/D213/D202）、行长 99、结尾换行、Tab 缩进 |
+
+> 注意：`smoke.ps1` 在 WSL 内跑的是 `~/ros2_ws/tools/wsl_smoke_test.sh`。改过验收脚本后必须先
+> `build` 或 `up` 同步，否则跑的是**旧副本**，你会拿到一个已经修好的假失败（这个坑踩过一次）。
+
+## 代码风格约定（踩过 pep257 的坑之后定下的）
+
+| 项 | 约定 | 原因 |
+| --- | --- | --- |
+| docstring | **英文**，摘要行以 ASCII 句点结尾 | `ament_pep257` 只认 `.`，中文「。」会被判 D400/D415 |
+| 多行 docstring | 摘要放在第二行，或干脆压成单行 | 否则触发 D213 |
+| docstring 首词 | 大写（英文）或直接不以拉丁小写字母开头 | 否则触发 D403 |
+| 注释 | 可以用中文 | 注释不参与 pep257/flake8 规则 |
+| 行长 | ≤ 99 字符 | `ament_flake8` 默认配置（E501） |
+| 文件结尾 | 必须有一个换行 | flake8 W292 |
+
+当前 lint 门禁状态（写清楚，避免"以为在检查其实没跑"）：
+
+- 5 个 `ament_cmake` 包：启用 `lint_cmake`；`warehouse_bringup` 因为含 Python 源码（launch + test），
+  另外启用了 `flake8` 与 `pep257`；`copyright`/`cpplint`/`cppcheck`/`uncrustify` 待 M6 有 C++ 源码并补齐
+  LICENSE 与版权头后开启；`xmllint` 因需要联网取 schema 而停用（package.xml 的合法性由构建期 catkin_pkg 覆盖）。
+- 3 个 `ament_python` 包：启用 `flake8` + `pep257` + 包契约测试（版本漂移检测）。
+
 ## 里程碑
 
-详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M0 基建**。
+详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M1 完成并验收通过** → 下一步 M2。
+
+M0 证据：`evidence/evidence-20260924-211212.txt`（8 包构建/测试全绿，4 个接口注册）。
+M1 证据：`evidence/evidence-20260924-212514.txt`（构建 + 5 个自定义接口 + 39 项测试全绿）、
+`evidence/smoke-20260924-212756.log`（运行期：节点/话题/三条 TF 链全部连通）。
+
+> 本机注意：PowerShell 是 **5.1**（没有 pwsh 7），且执行策略为 Restricted，
+> 所以脚本用 `powershell -ExecutionPolicy Bypass -File` 调用；`sync.ps1` 以 **UTF-8 BOM** 保存，
+> 否则 5.1 会把中文按 ANSI 解析成乱码。

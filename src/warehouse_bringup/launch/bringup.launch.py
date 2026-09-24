@@ -1,0 +1,65 @@
+"""warehouse_robot 顶层启动：按开关组合子系统（PDF §2）."""
+
+# 设计原则：
+#   * 这里只做"按开关组合子系统"，不写业务逻辑；
+#   * 所有子系统开关在 M1 就声明完毕 —— 上层脚本与测试依赖这个参数面，
+#     后续里程碑只负责把开关接到真实 launch 上，不再改参数名；
+#   * 仿真与真机的差别由 use_sim_time 与具体驱动 launch 决定，业务节点无感知。
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.substitutions import FindPackageShare
+
+
+def generate_launch_description():
+    bringup_share = FindPackageShare('warehouse_bringup')
+    use_sim_time = LaunchConfiguration('use_sim_time')
+
+    # 车体描述（TF 树根）：M1 已可用
+    description = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution([bringup_share, 'launch', 'description.launch.py'])
+        ]),
+        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        condition=IfCondition(LaunchConfiguration('start_description')),
+    )
+
+    # 以下子系统的开关在 M1 就固定下来（契约先行），接线按里程碑推进：
+    #   M2  start_imu            -> warehouse_imu/launch/imu.launch.py
+    #   M3  start_gazebo         -> warehouse_gazebo/launch/sim.launch.py（含 ros_gz 桥接与控制器）
+    #   M4  start_nav2           -> warehouse_bringup/launch/nav2.launch.py
+    #   M5  start_perception     -> warehouse_perception/launch/perception.launch.py
+    #   M6  start_moveit         -> warehouse_manipulation/launch/moveit.launch.py
+    #   M8  start_task_manager   -> warehouse_task_manager/launch/task_manager.launch.py
+
+    declared_arguments = [
+        DeclareLaunchArgument(
+            'use_sim_time', default_value='false',
+            description='仿真时置 true；真机保持 false'),
+        DeclareLaunchArgument(
+            'start_description', default_value='true',
+            description='启动 robot_state_publisher（TF 树根）'),
+        DeclareLaunchArgument(
+            'start_imu', default_value='false',
+            description='[M2] 启动 IMU 节点'),
+        DeclareLaunchArgument(
+            'start_gazebo', default_value='false',
+            description='[M3] 启动 Gazebo 仿真、桥接与 ros2_control'),
+        DeclareLaunchArgument(
+            'start_nav2', default_value='false',
+            description='[M4] 启动 Nav2 导航栈'),
+        DeclareLaunchArgument(
+            'start_perception', default_value='false',
+            description='[M5] 启动视觉感知节点'),
+        DeclareLaunchArgument(
+            'start_moveit', default_value='false',
+            description='[M6] 启动 MoveIt move_group'),
+        DeclareLaunchArgument(
+            'start_task_manager', default_value='false',
+            description='[M8] 启动任务调度节点'),
+    ]
+
+    return LaunchDescription(declared_arguments + [description])
