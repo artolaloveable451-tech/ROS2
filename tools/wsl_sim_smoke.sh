@@ -9,7 +9,7 @@ EVID="$WS/evidence"
 TS="$(date +%Y%m%d-%H%M%S)"
 LOG="$EVID/sim-smoke-$TS.log"
 LAUNCH_LOG="$EVID/sim-launch-$TS.log"
-WAIT_SECONDS="${SIM_WAIT:-60}"
+WAIT_SECONDS="${SIM_WAIT:-90}"
 
 mkdir -p "$EVID"
 cd "$WS" || exit 1

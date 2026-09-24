@@ -112,13 +112,24 @@ ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
 
 ## 里程碑
 
-详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M2 完成并验收通过** → 下一步 M3。
+详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M3 完成并验收通过** → 下一步 M4。
 
 M0 证据：`evidence/evidence-20260924-211212.txt`（8 包构建/测试全绿，4 个接口注册）。
 M1 证据：`evidence/evidence-20260924-212514.txt`（构建 + 5 个自定义接口 + 39 项测试全绿）、
 `evidence/smoke-20260924-212756.log`（运行期：节点/话题/三条 TF 链全部连通）。
 M2 证据：`evidence/evidence-20260924-214227.txt`（构建 + 75 项测试全绿，含 pty 真串口路径）、
 `evidence/smoke-20260924-214324.log`（运行期：IMU 100 Hz、accel.z≈9.8、四元数范数 1.0、诊断正常）。
+M3 证据：`evidence/evidence-20260924-222251.txt`（构建 + 81 项测试全绿）、
+`evidence/sim-smoke-20260924-222349.log`（仿真运行期 15/15 全通：`/clock` 32.7 Hz、`/scan` 9.4 Hz、
+`/imu/data_raw` 226 Hz、`/joint_states` 76.8 Hz、相机 11.9 Hz、深度 10.9 Hz；`/cmd_vel` 0.3 m/s
+持续 3 s 使 `/odom` 的 x 从 0 增至 **1.20 m**，四轮关节速度非零）。
+
+> **仿真运行的两个环境陷阱（都已修好并写进 launch 注释，勿回退）**
+> 1. `--headless-rendering` 在 WSL2 + OGRE2 下会让 Gazebo **abort**；改用 `-s`（server-only）
+>    并显式设置 `DISPLAY` / `LIBGL_ALWAYS_SOFTWARE=1` / `GALLIUM_DRIVER=llvmpipe` 后稳定出图。
+> 2. 不设 `IGN_GAZEBO_SYSTEM_PLUGIN_PATH=/opt/ros/humble/lib` 时，Gazebo 报
+>    `Failed to load system plugin [gz_ros2_control-system]`，症状极隐蔽：机器人插入成功、
+>    传感器全正常，但没有 `controller_manager`，控制器无处绑定、底盘不动。
 
 > 本机注意：PowerShell 是 **5.1**（没有 pwsh 7），且执行策略为 Restricted，
 > 所以脚本用 `powershell -ExecutionPolicy Bypass -File` 调用；`sync.ps1` 以 **UTF-8 BOM** 保存，
