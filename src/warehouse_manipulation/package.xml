@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>warehouse_manipulation</name>
+  <version>0.1.0</version>
+  <description>
+    机械臂抓取执行：grasp_action_server（C++ + MoveIt2 MoveGroupInterface）、
+    MoveIt 配置与 SRDF、夹爪控制、异常容错状态机（PDF §7/§8）。
+
+    语言决策说明：Humble 的 apt 源里没有 ros-humble-moveit-py（已实测 NOT_IN_INDEX），
+    因此走 C++ MoveGroupInterface —— 这是 Humble 上最成熟、零额外依赖的路径。
+  </description>
+  <maintainer email="dev@example.com">warehouse-robot-dev</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!--
+    M6 写节点时再引入以下依赖（现在声明了却没有代码使用，属于假依赖）：
+      rclcpp, rclcpp_action, moveit_ros_planning_interface, moveit_msgs,
+      control_msgs, sensor_msgs, geometry_msgs, tf2_ros, tf2_geometry_msgs, warehouse_msgs
+  -->
+
+  <exec_depend>moveit_ros_move_group</exec_depend>
+  <exec_depend>moveit_planners_ompl</exec_depend>
+  <exec_depend>controller_manager</exec_depend>
+  <exec_depend>joint_trajectory_controller</exec_depend>
+  <exec_depend>gripper_controllers</exec_depend>
+  <exec_depend>warehouse_msgs</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

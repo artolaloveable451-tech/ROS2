@@ -1,0 +1,19 @@
+# 在相机视野内检测目标物体并返回 base_link 下的 3D 位姿（PDF §6 的查询接口）
+#
+# 设计说明：
+#   - 该服务与 /perception/detections 话题并存：话题用于连续流，服务用于"要一次准结果"的抓取前查询；
+#   - roi 为空（points 长度为 0）表示全图搜索；给出 ROI 可显著降低误检并提速；
+#   - 返回全部匹配时，detections 按 confidence 降序排列。
+
+# --- Request ---
+string target_class            # 目标类别/颜色标签，如 "blue_tote"；空串 = 任意已注册目标
+bool return_all                # true = 返回全部匹配；false = 只返回最优的一个
+geometry_msgs/Polygon roi      # 可选 ROI（像素坐标），空 = 全图
+float32 min_confidence         # 置信度下限，低于此值的目标被丢弃（0.0 = 不过滤）
+
+---
+# --- Response ---
+bool found
+string message                 # 未找到时的原因说明（无目标/置信度不足/深度缺失/超时等）
+warehouse_msgs/BoxDetection[] detections
+float32 elapsed_ms             # 服务端处理耗时，便于排查

@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>warehouse_gazebo</name>
+  <version>0.1.0</version>
+  <description>
+    Gazebo Fortress 仿真环境：仓储 world（货架 A1-A4、通道、周转箱、打包台）、
+    ros_gz 桥接配置、麦轮速度控制用的 gz_ros2_control 配置（PDF §5）。
+    注意：Fortress 的 CLI 是 ign gazebo，gz sim 是 Garden+ 才有。
+  </description>
+  <maintainer email="dev@example.com">warehouse-robot-dev</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>ros_gz_sim</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
+  <exec_depend>ros_gz_interfaces</exec_depend>
+  <exec_depend>gz_ros2_control</exec_depend>
+  <exec_depend>ros2_control</exec_depend>
+  <exec_depend>ros2_controllers</exec_depend>
+  <exec_depend>controller_manager</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>warehouse_description</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

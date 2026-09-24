@@ -1,0 +1,31 @@
+# colcon 构建产物
+build/
+install/
+log/
+
+# 证据与日志（由 tools/ 生成，不入库）
+evidence/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# 补丁残留
+*.rej
+*.orig

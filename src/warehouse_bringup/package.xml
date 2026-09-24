@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>warehouse_bringup</name>
+  <version>0.1.0</version>
+  <description>
+    顶层组合与配置：一键 launch（仿真/真机可切换）、Nav2 与 SLAM 参数、rviz 配置、地图（PDF §2/§4）。
+    本包只做"组合"，不写业务逻辑。
+  </description>
+  <maintainer email="dev@example.com">warehouse-robot-dev</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>warehouse_description</exec_depend>
+  <exec_depend>warehouse_gazebo</exec_depend>
+  <exec_depend>warehouse_imu</exec_depend>
+  <exec_depend>warehouse_perception</exec_depend>
+  <exec_depend>warehouse_manipulation</exec_depend>
+  <exec_depend>warehouse_task_manager</exec_depend>
+
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>joint_state_publisher</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>nav2_bringup</exec_depend>
+  <exec_depend>navigation2</exec_depend>
+  <exec_depend>slam_toolbox</exec_depend>
+  <exec_depend>robot_localization</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

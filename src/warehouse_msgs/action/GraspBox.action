@@ -1,0 +1,38 @@
+# 抓取一个周转箱并放置到目标位置（PDF §7 的执行接口，§8 的容错信息一并预留）
+#
+# 设计说明：
+#   - grasp_pose 由感知节点（§6）给出，frame_id 必须是机器人基坐标系 base_link；
+#   - dry_run 让上位机在不动物理夹爪的前提下验证规划链路，调试与安全测试都要用；
+#   - feedback 里的 grip_effort 是 §8「力矩反馈判打滑」的数据通道，
+#     仿真里由夹爪 joint effort / 接触力给出，真机上由夹爪驱动器给出。
+
+# --- Goal ---
+string box_id                          # 目标箱标识，如 "blue_tote_01"；空串表示"抓感知到的最优目标"
+geometry_msgs/PoseStamped grasp_pose    # 期望抓取位姿（base_link 下），预抓取偏移由服务端计算
+string place_target                     # 放置目标名，如 "packing_station"；空串表示只抓不放
+bool dry_run                            # true = 只规划与校验，不真正闭合夹爪
+
+---
+# --- Result ---
+bool success
+string message                          # 人可读结果，失败时说明原因与所处状态
+geometry_msgs/PoseStamped final_pose     # 完成时的末端实际位姿，便于上位机核对
+uint8 error_code
+uint8 attempts                          # 含重试的实际尝试次数（§8 的重试上限对账用）
+
+uint8 ERROR_NONE=0
+uint8 ERROR_NO_TARGET=1
+uint8 ERROR_PLAN_FAILED=2
+uint8 ERROR_GRIP_SLIP=3
+uint8 ERROR_TIMEOUT=4
+uint8 ERROR_COLLISION_RISK=5
+uint8 ERROR_PLACE_FAILED=6
+uint8 ERROR_CANCELLED=7
+uint8 ERROR_HARDWARE=8
+
+---
+# --- Feedback ---
+string state                            # 状态机当前状态名，与 manipulation 节点内枚举一致
+float32 progress                        # 0.0 ~ 1.0
+float32 grip_effort                     # 夹爪力矩/电流反馈（归一化 0~1）
+float32 grip_position                   # 夹爪开口（m），用于判断"抓空"与"箱体宽度异常"

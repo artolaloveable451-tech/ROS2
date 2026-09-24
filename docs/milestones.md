@@ -1,0 +1,28 @@
+# 里程碑与验收标准
+
+顺序依据 PDF 的 9 个模块，**唯一一处调整**：把 §5（Gazebo 仿真）提到 §4（Nav2）之前——
+导航参数必须有仿真环境才能实测调优，否则只能盲写 YAML。
+
+| 里程碑 | 覆盖 PDF | 交付物 | 通过标准（可观测证据） |
+| --- | --- | --- | --- |
+| **M0** 基建 | §2 前半 | 8 包骨架、接口契约、git、双区同步与构建脚本 | `colcon build`+`colcon test` 全绿；`ros2 interface show` 能列出全部自定义接口；`ros2 pkg list` 有 8 个 `warehouse_*` |
+| **M1** 架构与拓扑 | §2 | 通信拓扑设计文档（话题/服务/Action/TF 树）、`bringup` 骨架、lint 接入 | 拓扑文档与实际代码一致；`ros2 launch warehouse_bringup bringup.launch.py` 空跑不崩；lint 全绿 |
+| **M2** IMU 感知 | §3 | 串口协议解析、`sensor_msgs/Imu` 发布、mock 串口、单元测试 | `ros2 topic hz /imu/data` 有稳定频率；协方差/时间戳/frame_id 正确；pytest 全绿 |
+| **M3** Gazebo 仿真 | §5 | Xacro 整车（麦轮+6 轴臂+RGB-D+IMU）、仓储 world、麦轮运动学、ros_gz 桥接 | `ign gazebo` 起得来；`/scan`、`/camera/*`、`/imu/data`、`/odom` 有数据；TF 树无断链；rviz 可见整车 |
+| **M4** Nav2 | §4 | map/AMCL/costmap/footprint/BT/参数 | `NavigateToPose` 到 A3 货架前定点成功，速度受限于 0.5 m/s，无碰撞 |
+| **M5** 视觉感知 | §6 | `object_perception_node`：HSV 检箱 + 深度 → 3D → `base_link` 位姿 | 仿真中对蓝色周转箱输出稳定的 `BoxDetection`；可视化 marker 正确；YOLO 开关预留 |
+| **M6** 抓取 | §7 | `GraspBox.action`、MoveIt2 配置（SRDF/IK/规划组）、C++ `grasp_action_server` | 仿真中完成一次「预抓取→接近→闭合→抬起→放置」；货架作为碰撞体不穿模 |
+| **M7** 异常容错 | §8 | 力矩/夹爪宽度判打滑、视觉重定位、显式状态机、超时与重试上限 | 注入「抓空」「箱体偏移」「超时」三种故障，节点按预期恢复或安全失败并给出 `error_code` |
+| **M8** 全链路 | §9 | Task Manager、WMS 指令接口、任务队列、Nav2+Grasp 编排 | 一条 WMS 指令（A3 货架取蓝箱→打包台）端到端跑完；失败可重入、可取消 |
+
+## 已确定的技术决策（含被环境推翻的原假设）
+
+1. **麦轮不套 `diff_drive`**：自写麦轮逆运动学节点，输出四轮速度 → `gz_ros2_control` 速度控制器；
+   同一节点在真机上对接电机驱动，仿真/真机同构。
+2. **抓取节点用 C++**：Humble 的 apt 里没有 `ros-humble-moveit-py`（已实测 NOT_IN_INDEX），
+   改走 `MoveGroupInterface`，这是 Humble 上最成熟且无额外依赖的路径。
+3. **视觉默认 HSV 颜色分割**：目标是明确的蓝色周转箱，免训练、可复现、仿真中最稳；
+   接口预留 YOLO 开关。
+4. **硬件走参数化 mock**：接口按真机语义写死，仿真/mock 与真机共用同一套上层逻辑。
+5. **Gazebo 用 Fortress + ros_gz**：Humble 的官方搭配；注意 CLI 是 `ign gazebo` 而非 `gz sim`
+   （后者是 Garden+ 才有），launch 里统一走 `ros_gz_sim`。
