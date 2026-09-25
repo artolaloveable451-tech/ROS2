@@ -1,0 +1,11 @@
+# 逆运动学求解器配置（PDF §7）
+#
+# 用 KDL（MoveIt 自带、无外部依赖）而不是 IKFast/TRAC-IK：
+# 这是"最稳定、最易调试"的选择（PDF 的全局约束就是这么要求的）——
+# KDL 对 6 轴串联臂够用，且不引入额外编译或标定步骤。
+
+arm:
+  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
+  kinematics_solver_search_resolution: 0.005
+  kinematics_solver_timeout: 0.05
+  kinematics_solver_attempts: 3

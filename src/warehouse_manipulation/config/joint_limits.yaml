@@ -1,0 +1,47 @@
+# 关节限位（加速度部分 MoveIt 必需，URDF 里没有）
+#
+# 速度上限必须与 URDF 的 <limit velocity> 一致，否则 MoveIt 会规划出
+# 硬件跟不上的轨迹（表现为仿真里"抖动/跟不上"，真机上更危险）。
+# 加速度是"保守工程值"：取速度上限的 1.5~2 倍，真机标定后应回填。
+
+joint_limits:
+  arm_joint_1:
+    has_velocity_limits: true
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 3.0
+  arm_joint_2:
+    has_velocity_limits: true
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 3.0
+  arm_joint_3:
+    has_velocity_limits: true
+    max_velocity: 2.5
+    has_acceleration_limits: true
+    max_acceleration: 4.0
+  arm_joint_4:
+    has_velocity_limits: true
+    max_velocity: 3.0
+    has_acceleration_limits: true
+    max_acceleration: 5.0
+  arm_joint_5:
+    has_velocity_limits: true
+    max_velocity: 3.0
+    has_acceleration_limits: true
+    max_acceleration: 5.0
+  arm_joint_6:
+    has_velocity_limits: true
+    max_velocity: 3.0
+    has_acceleration_limits: true
+    max_acceleration: 5.0
+  gripper_left_joint:
+    has_velocity_limits: true
+    max_velocity: 0.15
+    has_acceleration_limits: true
+    max_acceleration: 0.5
+  gripper_right_joint:
+    has_velocity_limits: true
+    max_velocity: 0.15
+    has_acceleration_limits: true
+    max_acceleration: 0.5

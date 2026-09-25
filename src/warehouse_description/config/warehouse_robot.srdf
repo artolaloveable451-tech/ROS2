@@ -1,0 +1,69 @@
+<?xml version="1.0"?>
+<!--
+  MoveIt 语义描述（SRDF）：告诉 MoveIt 哪些关节属于同一规划组、末端执行器是谁、哪些碰撞对可以忽略。
+
+  为什么必须手写：本机没有安装 moveit_resources_* 模板包（已确认），
+  所以不能像 Nav2 参数那样"从官方默认派生"，只能按 URDF 的真实结构写。
+
+  命名必须与 warehouse_description/urdf/warehouse_robot.urdf.xacro 严格一致：
+    arm_base_link -> arm_link_1..6 -> tool0 -> gripper_base_link -> gripper_left/right_link
+  改 URDF 的链路名就必须同步改这里，否则 MoveIt 会报 "group not found"。
+-->
+<robot name="warehouse_robot">
+
+  <!-- 仿真/真机里 base_footprint 由里程计提供位姿，因此用固定虚拟关节挂到 odom -->
+  <virtual_joint name="virtual_joint" type="fixed" parent_frame="odom" child_link="base_footprint"/>
+
+  <group name="arm">
+    <chain base_link="arm_base_link" tip_link="tool0"/>
+  </group>
+
+  <group name="gripper">
+    <joint name="gripper_left_joint"/>
+    <joint name="gripper_right_joint"/>
+  </group>
+
+  <group name="arm_with_gripper">
+    <group name="arm"/>
+    <group name="gripper"/>
+  </group>
+
+  <end_effector name="gripper" parent_link="tool0" group="gripper" parent_group="arm"/>
+
+  <!-- ============ 相邻碰撞对（MoveIt 要求显式声明，否则相邻连杆会被当成碰撞）============ -->
+  <disable_collisions link1="base_link" link2="base_footprint" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="front_left_wheel_link" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="front_right_wheel_link" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="rear_left_wheel_link" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="rear_right_wheel_link" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="imu_link" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="laser_link" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="camera_link" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="arm_base_link" reason="Adjacent"/>
+
+  <disable_collisions link1="arm_base_link" link2="arm_link_1" reason="Adjacent"/>
+  <disable_collisions link1="arm_link_1" link2="arm_link_2" reason="Adjacent"/>
+  <disable_collisions link1="arm_link_2" link2="arm_link_3" reason="Adjacent"/>
+  <disable_collisions link1="arm_link_3" link2="arm_link_4" reason="Adjacent"/>
+  <disable_collisions link1="arm_link_4" link2="arm_link_5" reason="Adjacent"/>
+  <disable_collisions link1="arm_link_5" link2="arm_link_6" reason="Adjacent"/>
+  <disable_collisions link1="arm_link_6" link2="tool0" reason="Adjacent"/>
+  <disable_collisions link1="tool0" link2="gripper_base_link" reason="Adjacent"/>
+  <disable_collisions link1="gripper_base_link" link2="gripper_left_link" reason="Adjacent"/>
+  <disable_collisions link1="gripper_base_link" link2="gripper_right_link" reason="Adjacent"/>
+
+  <!-- ============ 永远不可能碰撞的对（同轴/同侧，省规划时间）============ -->
+  <disable_collisions link1="arm_link_1" link2="arm_link_3" reason="Never"/>
+  <disable_collisions link1="arm_link_1" link2="arm_link_4" reason="Never"/>
+  <disable_collisions link1="arm_link_2" link2="arm_link_4" reason="Never"/>
+  <disable_collisions link1="arm_link_2" link2="arm_link_5" reason="Never"/>
+  <disable_collisions link1="arm_link_3" link2="arm_link_5" reason="Never"/>
+  <disable_collisions link1="arm_link_4" link2="arm_link_6" reason="Never"/>
+  <disable_collisions link1="gripper_left_link" link2="gripper_right_link" reason="Never"/>
+  <disable_collisions link1="gripper_left_link" link2="arm_link_2" reason="Never"/>
+  <disable_collisions link1="gripper_right_link" link2="arm_link_2" reason="Never"/>
+  <disable_collisions link1="camera_link" link2="laser_link" reason="Never"/>
+  <disable_collisions link1="camera_link" link2="imu_link" reason="Never"/>
+  <disable_collisions link1="laser_link" link2="imu_link" reason="Never"/>
+
+</robot>

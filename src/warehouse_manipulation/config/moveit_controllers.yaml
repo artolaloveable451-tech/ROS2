@@ -1,0 +1,24 @@
+# MoveIt 轨迹执行接口（PDF §7）
+#
+# 设计取舍（说清楚，避免后来者困惑）：MoveIt 只负责**机械臂** arm_controller（JTC，走 action）；
+# **夹爪不交给 MoveIt**：ros2_control 里的 gripper_controller 是 JointGroupPositionController
+# （话题式 Float64MultiArray），没有 GripperCommand action，硬塞进 MoveIt 需要额外
+# 适配器。抓取节点直接往 /gripper_controller/commands 发指令，链路更短、更易调试。
+# M7 的"力矩反馈判打滑"要从 /gripper/state 或 joint_states 读，也在同一层。
+
+moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControllerManager
+
+moveit_simple_controller_manager:
+  controller_names:
+    - arm_controller
+  arm_controller:
+    type: FollowJointTrajectory
+    action_ns: follow_joint_trajectory
+    default: true
+    joints:
+      - arm_joint_1
+      - arm_joint_2
+      - arm_joint_3
+      - arm_joint_4
+      - arm_joint_5
+      - arm_joint_6
