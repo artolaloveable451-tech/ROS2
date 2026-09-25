@@ -7,8 +7,6 @@
 #   输出的 pose.header.frame_id 固定为 base_link；相机系到基坐标系的变换在这里用 TF 完成，
 #   下游（抓取节点）不需要知道相机装在哪。
 
-import math
-
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
@@ -27,14 +25,16 @@ from warehouse_perception.depth_projector import (
     apply_transform,
     back_project,
     effective_depth_scale,
+    grasp_orientation,
     median_depth,
     quaternion_to_rotation,
-    yaw_towards_camera,
 )
 
 TOTE_HEIGHT_M = 0.15
 TOTE_WIDTH_M = 0.20
 TOTE_DEPTH_M = 0.30
+# 抓取取样点在检测框中心往下 1/4 框高处：避开箱顶面，落在竖直侧面上（详见 _pose_from_detection）
+FRONT_FACE_SAMPLE_FRACTION = 0.25
 
 
 class ObjectPerceptionNode(Node):
@@ -164,17 +164,27 @@ class ObjectPerceptionNode(Node):
         self._last_detection = message
 
     def _pose_from_detection(self, detection):
-        """Return (valid, point_in_camera_frame, distance_m)."""
+        """
+        Return (valid, point_in_camera_frame, distance_m).
+
+        取样点取检测框**中心往下 1/4 框高**处，而不是框中心：
+        相机装在 0.45 m，恰好与周转箱顶面（世界 0.45 m）等高，于是框中心落在**顶面**上，
+        位姿给出的高度就是箱口上沿 —— 抓取时手爪只能咬住箱子上沿几毫米。
+        M6 实测症状：夹爪确实夹住（开口 0.2998 ≈ 箱宽 0.30），抬起来却脱手，
+        箱子从 z=0.375 掉到 0.10。下移取样点后落在**竖直侧面**上，给出的高度是箱子中段，
+        手爪的 5 cm 高指面能整面贴住箱侧。
+        """
         if self._depth is None:
             return False, np.zeros(3), float('nan')
 
-        distance = median_depth(self._depth, detection.u, detection.v,
+        sample_v = detection.v + FRONT_FACE_SAMPLE_FRACTION * detection.height
+        distance = median_depth(self._depth, detection.u, sample_v,
                                 patch=self._depth_patch, scale=self._depth_scale_effective)
         if distance is None:
             return False, np.zeros(3), float('nan')
 
         info = self._camera_info
-        point = back_project(detection.u, detection.v, distance,
+        point = back_project(detection.u, sample_v, distance,
                              fx=info.k[0], fy=info.k[4], cx=info.k[2], cy=info.k[5])
         return True, point, distance
 
@@ -194,9 +204,13 @@ class ObjectPerceptionNode(Node):
         pose.pose.position.x = float(point_base[0])
         pose.pose.position.y = float(point_base[1])
         pose.pose.position.z = float(point_base[2])
-        yaw = yaw_towards_camera(point_base) if valid else 0.0
-        pose.pose.orientation.z = math.sin(yaw / 2.0)
-        pose.pose.orientation.w = math.cos(yaw / 2.0)
+        # 位置是**可见表面中心**（深度取自 ROI 中心像素），不是箱子几何中心；
+        # 下游抓取节点按"从表面往后退"计算工具位姿，所以两者语义必须一致。
+        quaternion = grasp_orientation(point_base) if valid else (0.0, 0.0, 0.0, 1.0)
+        pose.pose.orientation.x = quaternion[0]
+        pose.pose.orientation.y = quaternion[1]
+        pose.pose.orientation.z = quaternion[2]
+        pose.pose.orientation.w = quaternion[3]
         message.pose = pose
 
         message.dimensions = Vector3(x=TOTE_DEPTH_M, y=TOTE_WIDTH_M, z=TOTE_HEIGHT_M)

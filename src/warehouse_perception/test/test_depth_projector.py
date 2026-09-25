@@ -7,9 +7,9 @@ from warehouse_perception.depth_projector import (
     apply_transform,
     back_project,
     effective_depth_scale,
+    grasp_orientation,
     median_depth,
     quaternion_to_rotation,
-    yaw_towards_camera,
 )
 
 
@@ -78,10 +78,23 @@ def test_apply_transform_rotation_then_translation():
     assert point == pytest.approx(np.array([0.0, 1.0, 0.1]), abs=1e-9)
 
 
-def test_yaw_towards_camera_points_along_the_target():
-    assert yaw_towards_camera(np.array([1.0, 0.0, 0.0])) == pytest.approx(0.0)
-    assert yaw_towards_camera(np.array([0.0, 1.0, 0.0])) == pytest.approx(np.pi / 2)
-    assert yaw_towards_camera(np.array([-1.0, 0.0, 0.0])) == pytest.approx(np.pi)
+def test_grasp_orientation_points_the_tool_z_axis_at_the_target():
+    """The tool Z axis must point horizontally at the target, not straight up."""
+    rotation = quaternion_to_rotation(*grasp_orientation(np.array([2.0, 0.0, 0.5])))
+    assert rotation[:, 2] == pytest.approx(np.array([1.0, 0.0, 0.0]), abs=1e-9)
+
+
+def test_grasp_orientation_keeps_palm_vertical_and_fingers_horizontal():
+    """X axis points down: pointing up needs 180 deg, which exceeds arm_joint_6."""
+    rotation = quaternion_to_rotation(*grasp_orientation(np.array([1.5, 1.5, 0.3])))
+    assert rotation[:, 2] == pytest.approx(np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0), abs=1e-9)
+    assert rotation[:, 0] == pytest.approx(np.array([0.0, 0.0, -1.0]), abs=1e-9)
+    assert rotation[2, 1] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_grasp_orientation_falls_back_on_degenerate_target():
+    """A target straight above the base has no horizontal approach; use identity."""
+    assert grasp_orientation(np.array([0.0, 0.0, 1.0])) == pytest.approx((0.0, 0.0, 0.0, 1.0))
 
 
 def test_depth_scale_depends_on_encoding():

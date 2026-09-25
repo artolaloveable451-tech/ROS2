@@ -15,20 +15,19 @@ from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-REQUEST_ADAPTERS = ' '.join([
-    'default_planner_request_adapters/AddTimeOptimalParameterization',
-    'default_planner_request_adapters/ResolveConstraintFrames',
-    'default_planner_request_adapters/FixWorkspaceBounds',
-    'default_planner_request_adapters/FixStartStateBounds',
-    'default_planner_request_adapters/FixStartStateCollision',
-    'default_planner_request_adapters/FixStartStatePathConstraints',
-])
-
 
 def load_yaml(path):
     """Load a MoveIt parameter YAML file."""
     with open(path, encoding='utf-8') as handle:
         return yaml.safe_load(handle)
+
+
+def load_default_config(name):
+    """Load one of MoveIt's own default config files (same idea as deriving Nav2 params)."""
+    # moveit_configs_utils 的 Python 模块在本机导入不了，但它的 default_configs 目录是
+    # 随 ros-humble-moveit 一起装上的 —— 直接读官方文件，比手抄规划器参数表可靠。
+    share = get_package_share_directory('moveit_configs_utils')
+    return load_yaml(os.path.join(share, 'default_configs', name))
 
 
 def generate_launch_description():
@@ -42,16 +41,16 @@ def generate_launch_description():
     with open(srdf_file, encoding='utf-8') as handle:
         semantic_description = handle.read()
 
-    ompl_pipeline = {
-        'planning_plugin': 'ompl_interface/OMPLPlanner',
-        'request_adapters': REQUEST_ADAPTERS,
-        'start_state_max_bounds_error': 0.1,
-        'arm': {
-            'default_planner_config': 'RRTConnect',
-            'planner_configs': {
-                'RRTConnect': {'type': 'geometric::RRTConnect', 'range': 0.0},
-            },
-        },
+    # 结构与官方 default_configs 一致：骨架取 ompl_planning.yaml（注意里面是**单数**
+    # planning_plugin），规划器参数表取 ompl_defaults.yaml，再按本机机械臂补组级配置。
+    ompl_pipeline = load_default_config('ompl_planning.yaml')
+    ompl_pipeline['planning_plugins'] = ['ompl_interface/OMPLPlanner']
+    ompl_pipeline['planner_configs'] = load_default_config('ompl_defaults.yaml')['planner_configs']
+    ompl_pipeline['arm'] = {
+        'default_planner_config': 'RRTConnect',
+        'planner_configs': ['RRTConnect', 'RRTstar'],
+        'projection_evaluator': 'joints(arm_joint_1,arm_joint_2)',
+        'longest_valid_segment_fraction': 0.01,
     }
 
     declared_arguments = [
@@ -76,7 +75,16 @@ def generate_launch_description():
                 'use_sim_time': LaunchConfiguration('use_sim_time'),
                 'planning_pipelines': ['ompl'],
                 'default_planning_pipeline': 'ompl',
+                # 同一份配置给两遍，因为 move_group 里读它的地方有两处、键名还不一样：
+                #   规划管线（PlanningPipeline）按管线名取 ompl.planning_plugins（复数列表）；
+                #   move_group 能力层（MoveGroupContext）取的是**单数 planning_plugin**。
+                # 官方 default_configs/ompl_planning.yaml 里给的正是单数 planning_plugin。
+                # 只给复数那份时能力层退回默认的 CHOMP，日志为
+                #   "MoveGroup context using planning plugin chomp_interface/CHOMPPlanner"
+                #   + "Only joint-space goals are supported" / "Invalid goal constraints"，
+                # 笛卡尔位姿目标 0.2 s 内被拒（M6 实测，这是修错参数的第三轮，前后对比日志为证）。
                 'ompl': ompl_pipeline,
+                **ompl_pipeline,
                 # 描述统一由 bringup 的 robot_state_publisher 发布
                 'publish_robot_description': False,
                 'publish_robot_description_semantic': False,

@@ -6,6 +6,11 @@
 // 状态机（显式枚举，便于 M7 在其上加重试与恢复）：
 //   OPEN_GRIPPER -> PRE_GRASP -> APPROACH -> CLOSE -> VERIFY_GRIP -> LIFT -> [RELEASE] -> DONE
 //
+// 几何约定（M6 修正）：感知输出的位姿是**箱子可见表面中心**，姿态的 Z 轴是水平接近方向。
+//   工具目标位姿 = 表面中心沿 -Z 退 tool_stand_off_（掌板贴住近端面、指探入约 3 cm）
+//   预抓取位姿   = 工具目标位姿再沿 -Z 退 approach_retreat_
+//   抬起         = 工具目标位姿沿世界 +Z 抬 lift_height_（水平接近时沿工具轴退是横向平移，不是抬起）
+//
 // 夹爪为什么不走 MoveIt：ros2_control 里的 gripper_controller 是 JointGroupPositionController
 // （话题式 Float64MultiArray），没有 GripperCommand action。这里直接发话题，链路更短、更易调试，
 // 且 M7 的"力矩/宽度反馈判打滑"本来也要从 joint_states 读。
@@ -33,6 +38,9 @@ namespace warehouse_manipulation
 using GraspBox = warehouse_msgs::action::GraspBox;
 using GoalHandleGraspBox = rclcpp_action::ServerGoalHandle<GraspBox>;
 
+// 两指起码要走出这么多行程，才算"控制器真的在驱动夹爪"（否则按未动作处理）
+constexpr double kMinimumFingerTravel = 0.005;
+
 class GraspActionServer : public rclcpp::Node
 {
 public:
@@ -41,10 +49,16 @@ public:
   {
     // 参数默认值刻意保守：宁可慢一点，也不要撞货架（PDF §7 的安全要求）
     open_position_ = declare_parameter("open_position", 0.0);
-    closed_position_ = declare_parameter("closed_position", 0.035);
-    approach_height_ = declare_parameter("approach_height", 0.12);
-    lift_height_ = declare_parameter("lift_height", 0.15);
-    grasp_width_threshold_ = declare_parameter("grasp_width_threshold", 0.012);
+    // 命令要按实测的"半程"特性补偿（tools/gripper_check.py 量过：命令与行程严格线性，
+    // 但每根指只走命令的一半）。要让净开口合到箱子宽度 0.30，需要命令 0.34-0.30=0.04；
+    // 这里给 0.056，即命令层面多压 16 mm，用来产生夹紧力（实际会停在接触位置）。
+    closed_position_ = declare_parameter("closed_position", 0.056);
+    finger_open_gap_ = declare_parameter("finger_open_gap", 0.34);
+    tool_stand_off_ = declare_parameter("tool_stand_off", 0.058);
+    approach_retreat_ = declare_parameter("approach_retreat", 0.10);
+    lift_height_ = declare_parameter("lift_height", 0.08);
+    lift_retreat_ = declare_parameter("lift_retreat", 0.10);
+    grip_contact_threshold_ = declare_parameter("grip_contact_threshold", 0.005);
     max_attempts_ = declare_parameter("max_attempts", 3);
     velocity_scaling_ = declare_parameter("velocity_scaling", 0.2);
     acceleration_scaling_ = declare_parameter("acceleration_scaling", 0.2);
@@ -65,8 +79,8 @@ public:
       std::bind(&GraspActionServer::HandleAccepted, this, std::placeholders::_1));
 
     RCLCPP_INFO(get_logger(),
-      "grasp_action_server 已启动：动作名 /grasp_box，夹爪阈值 %.4f m，最大尝试 %d 次",
-      grasp_width_threshold_, max_attempts_);
+      "grasp_action_server 已启动：动作名 /grasp_box，全开开口 %.3f m，接触判定欠程 %.4f m，"
+      "最大尝试 %d 次", finger_open_gap_, grip_contact_threshold_, max_attempts_);
   }
 
   // MoveGroupInterface 必须在节点已被 executor 接管之后再构造，否则会卡住等待 TF
@@ -127,8 +141,10 @@ private:
       }
     }
     if (found_left && found_right) {
-      // 两个指对向运动，开口宽度 = 两指行程之和
-      finger_opening_ = left + right;
+      finger_left_ = left;
+      finger_right_ = right;
+      // 关节值 = 每根指的**合拢行程**（0 = 全开），所以净开口 = 全开开口 - 两指行程之和
+      finger_gap_ = finger_open_gap_ - (left + right);
       has_gripper_state_ = true;
     }
   }
@@ -149,10 +165,10 @@ private:
     feedback->state = state;
     feedback->progress = progress;
     feedback->grip_effort = 0.0F;          // M7 接入力矩/电流反馈后填充
-    feedback->grip_position = static_cast<float>(finger_opening_);
+    feedback->grip_position = static_cast<float>(finger_gap_);
     goal_handle->publish_feedback(feedback);
-    RCLCPP_INFO(get_logger(), "[%s] progress=%.2f opening=%.4f", state.c_str(), progress,
-      finger_opening_);
+    RCLCPP_INFO(get_logger(), "[%s] progress=%.2f 开口=%.4f m", state.c_str(), progress,
+      finger_gap_);
   }
 
   bool MoveTo(const geometry_msgs::msg::PoseStamped & target, const std::string & label)
@@ -173,7 +189,26 @@ private:
     return true;
   }
 
-  geometry_msgs::msg::PoseStamped OffsetZ(
+  // 沿**工具自身 Z 轴**平移：负值 = 从目标往后退（夹爪的伸入方向就是工具 +Z）。
+  // 旧实现只会沿世界 +Z 抬高，而本任务的抓取姿态是水平伸入，于是"预抓取点"落在
+  // 箱子正上方、最终点正好落在箱子内部 —— 规划器报 "Invalid goal state"。
+  geometry_msgs::msg::PoseStamped OffsetAlongTool(
+    const geometry_msgs::msg::PoseStamped & pose, double distance) const
+  {
+    const auto & rotation = pose.pose.orientation;
+    // 四元数对应旋转矩阵的第三列，就是姿态的 Z 轴
+    const double axis_x = 2.0 * (rotation.x * rotation.z + rotation.w * rotation.y);
+    const double axis_y = 2.0 * (rotation.y * rotation.z - rotation.w * rotation.x);
+    const double axis_z = 1.0 - 2.0 * (rotation.x * rotation.x + rotation.y * rotation.y);
+    auto shifted = pose;
+    shifted.pose.position.x += distance * axis_x;
+    shifted.pose.position.y += distance * axis_y;
+    shifted.pose.position.z += distance * axis_z;
+    return shifted;
+  }
+
+  // 沿世界 Z 平移：抬起动作必须竖直向上，而不是沿工具轴（工具轴是水平的）
+  geometry_msgs::msg::PoseStamped OffsetWorldZ(
     const geometry_msgs::msg::PoseStamped & pose, double dz) const
   {
     auto shifted = pose;
@@ -203,7 +238,7 @@ private:
     if (goal->dry_run) {
       ReportState(goal_handle, "DRY_RUN_PLAN", 0.5F);
       move_group_->setStartStateToCurrentState();
-      move_group_->setPoseTarget(OffsetZ(goal->grasp_pose, approach_height_));
+      move_group_->setPoseTarget(OffsetAlongTool(goal->grasp_pose, -tool_stand_off_));
       moveit::planning_interface::MoveGroupInterface::Plan plan;
       const bool planned = move_group_->plan(plan) == moveit::core::MoveItErrorCode::SUCCESS;
       result->success = planned;
@@ -231,7 +266,10 @@ private:
       ReportState(goal_handle, "OPEN_GRIPPER", 0.1F);
       PublishGripper(open_position_);
 
-      const auto pre_grasp = OffsetZ(goal->grasp_pose, approach_height_);
+      // 感知给的位姿是**箱子可见表面中心**。工具位姿 = 从该点沿接近方向退 tool_stand_off_，
+      // 退到"掌板前端面刚好贴在箱子近端面外、指还探进去约 3 cm"的位置。
+      const auto tool_pose = OffsetAlongTool(goal->grasp_pose, -tool_stand_off_);
+      const auto pre_grasp = OffsetAlongTool(tool_pose, -approach_retreat_);
       ReportState(goal_handle, "PRE_GRASP", 0.25F);
       if (!MoveTo(pre_grasp, "预抓取")) {
         result->error_code = GraspBox::Result::ERROR_PLAN_FAILED;
@@ -240,7 +278,7 @@ private:
       }
 
       ReportState(goal_handle, "APPROACH", 0.45F);
-      if (!MoveTo(goal->grasp_pose, "接近")) {
+      if (!MoveTo(tool_pose, "接近")) {
         result->error_code = GraspBox::Result::ERROR_COLLISION_RISK;
         result->message = "接近过程规划失败（疑似碰撞风险）";
         continue;
@@ -250,17 +288,39 @@ private:
       PublishGripper(closed_position_);
 
       ReportState(goal_handle, "VERIFY_GRIP", 0.75F);
-      if (has_gripper_state_ && finger_opening_ < grasp_width_threshold_) {
-        // 两指几乎合拢 = 中间没有东西 = 抓空
+      // 判据用**净开口**而不是"命令减实测"：空夹时净开口应到 finger_open_gap_ - closed_position_，
+      // 两指之间夹住东西则开口更大。这样量纲一致，也不受控制器"半程"特性的影响。
+      // 旧实现拿命令直接减实测关节值，里面恒定含 50% 的系统偏差 —— 空夹也会报"夹住了"，
+      // 于是把一次真实的抓空当成了成功（M6 实测：开口 0.312 > 箱子 0.30，根本没碰到箱子）。
+      const double expected_gap = finger_open_gap_ - closed_position_;
+      const double extra_gap = finger_gap_ - expected_gap;
+      const double measured = 0.5 * (finger_left_ + finger_right_);
+      RCLCPP_INFO(get_logger(),
+        "闭合判定：命令 %.4f，实测开口 %.4f（空夹应为 %.4f），多出 %.4f（阈值 %.4f）",
+        closed_position_, finger_gap_, expected_gap, extra_gap, grip_contact_threshold_);
+      if (!has_gripper_state_ || measured < kMinimumFingerTravel) {
         result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
-        result->message = "抓空：夹爪完全闭合（开口 " + std::to_string(finger_opening_) + " m）";
+        result->message = "夹爪未动作：两指行程几乎为 0（控制器未驱动或关节名不匹配）";
+        RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
+        continue;
+      }
+      if (extra_gap <= grip_contact_threshold_) {
+        result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
+        result->message = "抓空：净开口到了空夹位置（多出 " + std::to_string(extra_gap) + " m）";
         RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
         PublishGripper(open_position_);
         continue;
       }
 
       ReportState(goal_handle, "LIFT", 0.9F);
-      if (!MoveTo(pre_grasp, "抬起")) {
+      // 抬起 = 沿工具轴后退 lift_retreat_ + 竖直上升 lift_height_，而不是单纯竖直上抬：
+      // 本臂在"水平前伸 + 竖直抬到 0.458 m"处的逆解恰好落在**腕部奇异位形**（j5≈0，
+      // 离线逆解分析给出 [0, 0.584, 0.947, 0, 0.04, 0]），KDL 数值求解在奇异点找不到解，
+      // 规划器只报 "Invalid goal state" 且**不含任何碰撞信息** —— 极易误判成碰撞问题。
+      // 加 0.10 m 后退后解变成 j5≈-0.33，远离奇异；同时也把箱子从托盘上拖离，物证更明确。
+      const auto lifted = OffsetWorldZ(OffsetAlongTool(tool_pose, -lift_retreat_),
+        lift_height_);
+      if (!MoveTo(lifted, "抬起")) {
         result->error_code = GraspBox::Result::ERROR_PLAN_FAILED;
         result->message = "抬起失败（货物可能过重或卡住）";
         continue;
@@ -275,7 +335,7 @@ private:
       result->success = true;
       result->error_code = GraspBox::Result::ERROR_NONE;
       result->message = "抓取成功（尝试 " + std::to_string(attempt) + " 次）";
-      result->final_pose = pre_grasp;
+      result->final_pose = lifted;
       ReportState(goal_handle, "DONE", 1.0F);
       goal_handle->succeed(result);
       return;
@@ -289,17 +349,22 @@ private:
 
   // 参数
   double open_position_{0.0};
-  double closed_position_{0.035};
-  double approach_height_{0.12};
-  double lift_height_{0.15};
-  double grasp_width_threshold_{0.012};
+  double closed_position_{0.056};
+  double finger_open_gap_{0.34};
+  double tool_stand_off_{0.058};
+  double approach_retreat_{0.10};
+  double lift_height_{0.08};
+  double lift_retreat_{0.10};
+  double grip_contact_threshold_{0.005};
   int max_attempts_{3};
   double velocity_scaling_{0.2};
   double acceleration_scaling_{0.2};
   double plan_timeout_s_{10.0};
   double settle_time_s_{0.8};
 
-  double finger_opening_{0.0};
+  double finger_left_{0.0};
+  double finger_right_{0.0};
+  double finger_gap_{0.34};
   bool has_gripper_state_{false};
 
   std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;

@@ -49,6 +49,15 @@
   <disable_collisions link1="arm_link_5" link2="arm_link_6" reason="Adjacent"/>
   <disable_collisions link1="arm_link_6" link2="tool0" reason="Adjacent"/>
   <disable_collisions link1="tool0" link2="gripper_base_link" reason="Adjacent"/>
+  <!-- tool0 是无几何体的纯坐标系，MoveIt 的"相邻连杆"推导在这里**断链**：
+       arm_link_6 与掌板实际只隔一个空的 tool0，两者几何上紧贴（连杆端面就是掌板背面），
+       于是被当成需要检查的碰撞对，FCL 因浮点边界**间歇性**报
+         "Found a contact between 'arm_link_6' and 'gripper_base_link'"
+       —— 表现为同一目标位姿的规划随机失败（M6 实测：有时 0.02 s 成功、有时 40 ms 被拒）。
+       这两条不是"放宽检查"，而是补上被空坐标系截断的真实相邻关系。 -->
+  <disable_collisions link1="arm_link_6" link2="gripper_base_link" reason="Adjacent"/>
+  <disable_collisions link1="arm_link_6" link2="gripper_left_link" reason="Never"/>
+  <disable_collisions link1="arm_link_6" link2="gripper_right_link" reason="Never"/>
   <disable_collisions link1="gripper_base_link" link2="gripper_left_link" reason="Adjacent"/>
   <disable_collisions link1="gripper_base_link" link2="gripper_right_link" reason="Adjacent"/>
 
@@ -60,8 +69,9 @@
   <disable_collisions link1="arm_link_3" link2="arm_link_5" reason="Never"/>
   <disable_collisions link1="arm_link_4" link2="arm_link_6" reason="Never"/>
   <disable_collisions link1="gripper_left_link" link2="gripper_right_link" reason="Never"/>
-  <disable_collisions link1="gripper_left_link" link2="arm_link_2" reason="Never"/>
-  <disable_collisions link1="gripper_right_link" link2="arm_link_2" reason="Never"/>
+  <!-- 这里原先还有两条 "手指 <-> arm_link_2 永不碰撞"。夹爪加宽到 0.36 m 之后这个断言
+       不再成立（收臂时指尖有可能扫到上臂），留着会让 MoveIt **静默漏检**该碰撞对，
+       所以删掉：未列出的对默认会被检查。 -->
   <disable_collisions link1="camera_link" link2="laser_link" reason="Never"/>
   <disable_collisions link1="camera_link" link2="imu_link" reason="Never"/>
   <disable_collisions link1="laser_link" link2="imu_link" reason="Never"/>

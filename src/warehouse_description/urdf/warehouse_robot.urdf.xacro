@@ -49,9 +49,16 @@
   <xacro:property name="camera_z"     value="0.45"/>
   <xacro:property name="camera_pitch" value="0.10"/>
 
-  <!-- 2D 激光：前方偏上，扫货架与通道 -->
-  <xacro:property name="laser_x" value="0.16"/>
-  <xacro:property name="laser_y" value="0.00"/>
+  <!-- 2D 激光：前方偏上，扫货架与通道。
+       高度 0.34 是 M4 导航验收时定下的扫描平面，**不要动**（改了要重验 M4 的地图匹配）。
+       但 x/y **必须偏移，不能放在车体中心线上**：M6 实测抓取时腕部（arm_link_4/5/6，
+       半径 4~5 cm）会扫过正前方中心线 z≈0.32~0.41 的空间，而箱子高度决定了这些连杆
+       只能待在那里 —— 放在中心线上时 MoveIt 明确报
+         "laser_link <-> arm_link_4 / arm_link_5 / arm_link_6" 碰撞，
+       抓取目标被判定为 Invalid goal state。挪到前侧偏置后，y 方向让开 ≥9 cm，
+       雷达仍在底盘顶面之上（底盘半宽 0.16，安装点 0.14），扫描平面高度不变。 -->
+  <xacro:property name="laser_x" value="0.15"/>
+  <xacro:property name="laser_y" value="-0.14"/>
   <xacro:property name="laser_z" value="0.34"/>
 
   <!-- 6 轴臂安装位与各段长度 -->
@@ -71,9 +78,21 @@
   <xacro:property name="arm_mass_scale" value="1.0"/>
 
   <!-- 夹爪 -->
+  <!-- 夹爪尺寸由**被夹对象**反推，不是随手取的：
+       周转箱 models/tote 是 0.30 x 0.20 x 0.15 m，机器人正面接近它的 0.20 m 面，
+       所以两指必须跨过 0.30 m 宽 —— 指根间距 2*0.18=0.36，内侧面净开口 0.34 m，
+       留 20 mm/侧 余量吸收视觉定位误差（M5 实测检测误差在厘米级）。
+       掌板 0.38 m 宽，正好把两根指连成实体，且其前端面就是"贴住箱子近端面"的限位面。 -->
   <xacro:property name="gripper_base_len" value="0.05"/>
   <xacro:property name="gripper_finger_len" value="0.06"/>
-  <xacro:property name="gripper_max_opening" value="0.04"/>
+  <!-- 指的截面 0.05(高) x 0.02(厚)：高度 0.05 是照着箱子 0.15 的高度给的三分之一。
+       原先只有 0.012 高，接触面是一条 12 mm 的窄带，夹住后一抬就滑脱
+       （M6 实测：箱子 z 从 0.375 掉到 0.10，即夹住又脱手）。 -->
+  <xacro:property name="gripper_finger_thick" value="0.02"/>
+  <xacro:property name="gripper_finger_height" value="0.05"/>
+  <xacro:property name="gripper_palm_width" value="0.38"/>
+  <xacro:property name="gripper_finger_offset" value="0.18"/>
+  <xacro:property name="gripper_finger_stroke" value="0.035"/>
 
   <!-- ==================== 惯性宏 ==================== -->
   <xacro:macro name="box_inertia" params="m x y z">
@@ -466,13 +485,13 @@
   <!-- ==================== 平行夹爪 ==================== -->
   <link name="gripper_base_link">
     <visual>
-      <geometry><box size="0.05 0.06 ${gripper_base_len}"/></geometry>
+      <geometry><box size="0.05 ${gripper_palm_width} ${gripper_base_len}"/></geometry>
       <material name="gripper_metal"/>
     </visual>
     <collision>
-      <geometry><box size="0.05 0.06 ${gripper_base_len}"/></geometry>
+      <geometry><box size="0.05 ${gripper_palm_width} ${gripper_base_len}"/></geometry>
     </collision>
-    <xacro:box_inertia m="0.25" x="0.05" y="0.06" z="${gripper_base_len}"/>
+    <xacro:box_inertia m="0.35" x="0.05" y="${gripper_palm_width}" z="${gripper_base_len}"/>
   </link>
 
   <joint name="gripper_base_joint" type="fixed">
@@ -485,29 +504,50 @@
     <link name="${name}_link">
       <visual>
         <origin xyz="0 0 ${gripper_finger_len / 2}"/>
-        <geometry><box size="0.012 0.03 ${gripper_finger_len}"/></geometry>
+        <geometry><box size="${gripper_finger_height} ${gripper_finger_thick}
+          ${gripper_finger_len}"/></geometry>
         <material name="gripper_metal"/>
       </visual>
       <collision>
         <origin xyz="0 0 ${gripper_finger_len / 2}"/>
-        <geometry><box size="0.012 0.03 ${gripper_finger_len}"/></geometry>
+        <geometry><box size="${gripper_finger_height} ${gripper_finger_thick}
+          ${gripper_finger_len}"/></geometry>
       </collision>
-      <xacro:box_inertia m="0.06" x="0.012" y="0.03" z="${gripper_finger_len}"/>
+      <xacro:box_inertia m="0.06" x="${gripper_finger_height}"
+                         y="${gripper_finger_thick}" z="${gripper_finger_len}"/>
     </link>
 
     <joint name="${name}_joint" type="prismatic">
       <parent link="gripper_base_link"/>
       <child link="${name}_link"/>
-      <origin xyz="0 ${sign * 0.03} ${gripper_base_len / 2}" rpy="0 0 0"/>
-      <axis xyz="0 1 0"/>
-      <limit lower="0.0" upper="${gripper_max_opening}" effort="25.0" velocity="0.15"/>
+      <origin xyz="0 ${sign * gripper_finger_offset} ${gripper_base_len / 2}" rpy="0 0 0"/>
+      <!-- 轴必须带 sign：两指装在 ±y 两侧，名义轴都是 +y 的话两个指会朝**同一侧**平移，
+           夹爪永远合不上（M6 首轮实测就是这么"夹"的）。加上 sign 后两指相向运动。 -->
+      <axis xyz="0 ${-sign} 0"/>
+      <!-- 关节值语义：0 = 完全张开（净开口 0.34 m），增大 = 合拢。
+           上限 0.035 是"空夹时两指内侧面刚接触"的行程（(0.34-0.27)/2 之外留余量），
+           超过就会出现两指互穿。 -->
+      <limit lower="0.0" upper="${gripper_finger_stroke}" effort="25.0" velocity="0.15"/>
       <dynamics damping="0.2" friction="0.1"/>
     </joint>
   </xacro:macro>
 
-  <!-- sign = -1 的指朝 +y 合拢；两个指一起动即可夹住/松开 -->
+  <!-- sign=-1 的指在 -y 侧沿 +y 合拢；sign=+1 的指在 +y 侧沿 -y 合拢 -->
   <xacro:gripper_finger name="gripper_left"  sign="-1"/>
   <xacro:gripper_finger name="gripper_right" sign="1"/>
+
+  <!-- 指面摩擦：真实平行夹爪的指面都贴橡胶垫，不给就是"金属夹金属"。
+       M6 实测：默认摩擦下夹爪能夹住周转箱（开口停在 0.305 ≈ 箱宽 0.30）并确认到
+       接触，但抬起时两指在箱侧面**打滑上移**、箱子 z 一动不动 —— 夹持摩擦力不足以
+       克服重力。这里按橡胶垫给 mu=2.0，是补齐建模而不是放宽判据。 -->
+  <gazebo reference="gripper_left_link">
+    <mu1>2.0</mu1>
+    <mu2>2.0</mu2>
+  </gazebo>
+  <gazebo reference="gripper_right_link">
+    <mu1>2.0</mu1>
+    <mu2>2.0</mu2>
+  </gazebo>
 
   <!-- ==================== ros2_control ==================== -->
   <ros2_control name="warehouse_robot_system" type="system">

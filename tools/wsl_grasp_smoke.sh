@@ -19,7 +19,14 @@ MOVEIT_LOG="$EVID/grasp-moveit-$TS.log"
 SERVER_LOG="$EVID/grasp-server-$TS.log"
 
 SPAWN_X="${SPAWN_X:-4.8}"
-SPAWN_Y="${SPAWN_Y:--0.85}"
+# 站位必须是 0.47 m：机械臂要把工具放到 base_link 的 x≈0.41（掌板前端面 ≈0.46），
+# 所以箱子近端面得在 x≈0.47 处。取货工位在 y=-1.15、箱子近端面 y=-1.05，
+# 于是机器人站在 y=-0.58。
+#   站小了不行：掌板宽 0.38 m，抓取点在 x≈0.34 时会正好落在**相机**（x 0.155~0.245、
+#   z 0.45）正下方，抬起时夹爪顶部撞相机 —— 表现为抬起目标 Invalid goal state。
+#   站大了也不行：机械臂 x≈0.50 就到极限（离线逆解分析：x=0.55 位置误差 50 mm）。
+# 站位偏了会直接表现为"预抓取不可达"或"抬起失败"，与抓取逻辑无关。
+SPAWN_Y="${SPAWN_Y:--0.58}"
 SPAWN_YAW="${SPAWN_YAW:--1.5708}"
 
 mkdir -p "$EVID"
@@ -35,6 +42,14 @@ check() {
   if "$@" >>"$LOG" 2>&1; then say "PASS  $desc"; else say "FAIL  $desc"; FAIL=$((FAIL + 1)); fi
 }
 
+# 直接向 Gazebo 要周转箱的世界坐标。
+# 为什么必须查这个：动作返回 success 只说明"状态机走完了"，不能证明箱子真的被抓起来。
+# 只有箱子 z 抬高了才是物证 —— 判据是抓取前后的 z 差，而不是自报的成功标志。
+tote_z() {
+  timeout 12 ign topic -e -t /world/warehouse/pose/info -n 1 2>/dev/null \
+    | awk '/name: "tote_picking"/{found=1} found && /z:/{gsub(/[^0-9.eE-]/, "", $2); print $2; exit}'
+}
+
 say "=== M6 抓取运行期验收 ==="
 say "时间: $(date -Is)  出生位姿 ($SPAWN_X, $SPAWN_Y, yaw=$SPAWN_YAW)"
 
@@ -45,13 +60,15 @@ setsid ros2 launch warehouse_bringup bringup.launch.py \
 SIM_PID=$!
 say "1) 仿真 + 感知已启动（pid=$SIM_PID）"
 
+# 就绪判据一律用**真实订阅者**（tools/layer_check.py），不用 `ros2 topic hz`：
+# 后者在本机合并负载下给过假阴性 —— M6 本轮它报 "检测=0"，可抓取客户端明明收到了
+# 检测位姿（目标被正常接受）。出现这种自相矛盾的证据要换工具，而不是加解释。
+probe_ready() {
+  timeout 30 python3 "$WS/tools/layer_check.py" 6 2>/dev/null | grep -q "OK   $1"
+}
 CAM_READY=0
-for _ in $(seq 1 40); do
-  sleep 2
-  if timeout 8 ros2 topic hz /camera/color/image_raw 2>/dev/null | grep -qm1 'average rate'; then
-    CAM_READY=1
-    break
-  fi
+for _ in $(seq 1 15); do
+  if probe_ready /camera/color/image_raw; then CAM_READY=1; break; fi
 done
 say "   相机就绪=$CAM_READY"
 if [ "$CAM_READY" -ne 1 ]; then
@@ -59,12 +76,8 @@ if [ "$CAM_READY" -ne 1 ]; then
   tail -n 15 "$SIM_LOG" | tee -a "$LOG"
 fi
 DET_READY=0
-for _ in $(seq 1 60); do
-  sleep 2
-  if timeout 8 ros2 topic hz /perception/detections 2>/dev/null | grep -qm1 'average rate'; then
-    DET_READY=1
-    break
-  fi
+for _ in $(seq 1 25); do
+  if probe_ready /perception/detections; then DET_READY=1; break; fi
 done
 say "   检测就绪=$DET_READY"
 
@@ -92,9 +105,11 @@ sleep 8
 check "抓取动作服务器在线" bash -c "timeout 10 ros2 action list 2>/dev/null | grep -q '^/grasp_box$'"
 check "move_group 提供 /compute_ik" bash -c "ros2 service list 2>/dev/null | grep -q '^/compute_ik$'"
 check "臂控制器在跑（/joint_states 有数据）" bash -c \
-  "timeout 10 ros2 topic hz /joint_states 2>/dev/null | grep -qm1 'average rate'"
+  "timeout 30 python3 $WS/tools/layer_check.py 6 2>/dev/null | grep -q 'OK   /joint_states'"
 
 say "4) 运行抓取客户端（感知位姿 -> GraspBox）"
+TOTE_Z_BEFORE="$(tote_z)"
+say "   抓取前 tote_picking 世界 z = ${TOTE_Z_BEFORE:-（查询失败）}"
 if python3 "$WS/tools/grasp_check.py" 90 2>&1 | tee -a "$LOG"; then
   say "PASS  抓取客户端全流程通过"
 else
@@ -102,6 +117,25 @@ else
   FAIL=$((FAIL + 1))
   say "--- 抓取节点日志尾部 ---"
   tail -n 15 "$SERVER_LOG" | tee -a "$LOG"
+fi
+TOTE_Z_AFTER="$(tote_z)"
+say "   抓取后 tote_picking 世界 z = ${TOTE_Z_AFTER:-（查询失败）}"
+
+say "--- 抓取服务端的几何/夹爪判定日志 ---"
+grep -E '闭合判定|第 [0-9]+/[0-9]+ 次尝试|规划失败|抓空|夹爪未动作' "$SERVER_LOG" 2>/dev/null \
+  | tail -n 8 | tee -a "$LOG"
+
+if [ -n "$TOTE_Z_BEFORE" ] && [ -n "$TOTE_Z_AFTER" ]; then
+  LIFTED=$(awk -v a="$TOTE_Z_AFTER" -v b="$TOTE_Z_BEFORE" 'BEGIN{print (a - b > 0.05) ? 1 : 0}')
+  if [ "$LIFTED" -eq 1 ]; then
+    say "PASS  物证：周转箱被抬离台面 $(awk -v a="$TOTE_Z_AFTER" -v b="$TOTE_Z_BEFORE" 'BEGIN{printf "%.3f", a - b}') m"
+  else
+    say "FAIL  物证：周转箱 z 几乎没变（动作自报成功也不能算数）"
+    FAIL=$((FAIL + 1))
+  fi
+else
+  say "WARN  拿不到 Gazebo 侧箱体位姿，缺少物证（不计入失败，但本轮不做 PASS 判定）"
+  FAIL=$((FAIL + 1))
 fi
 
 say "--- 关闭 ---"

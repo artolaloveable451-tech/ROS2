@@ -4,6 +4,8 @@
 # 再用给定的旋转/平移把它搬到 base_link。TF 查询留在节点里，这里只做数学，
 # 因此可以脱离 ROS 与仿真直接单测。
 
+import math
+
 import numpy as np
 
 
@@ -69,6 +71,73 @@ def quaternion_to_rotation(x: float, y: float, z: float, w: float) -> np.ndarray
     ], dtype=np.float64)
 
 
-def yaw_towards_camera(point_base: np.ndarray) -> float:
-    """Return a planar yaw the gripper should use to face the object from base_link."""
-    return float(np.arctan2(point_base[1], point_base[0]))
+def rotation_to_quaternion(rotation: np.ndarray) -> tuple:
+    """Convert a 3x3 rotation matrix into a (x, y, z, w) quaternion."""
+    # 用分支法而不是"trace 公式一把梭"：trace 接近 0 时 (w = sqrt(trace+1)/2) 会因
+    # 除小数放大误差，选最大分量所在分支数值最稳。
+    m = np.asarray(rotation, dtype=np.float64)
+    trace = float(m[0, 0] + m[1, 1] + m[2, 2])
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        w = 0.25 * s
+        x = (m[2, 1] - m[1, 2]) / s
+        y = (m[0, 2] - m[2, 0]) / s
+        z = (m[1, 0] - m[0, 1]) / s
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
+        w = (m[2, 1] - m[1, 2]) / s
+        x = 0.25 * s
+        y = (m[0, 1] + m[1, 0]) / s
+        z = (m[0, 2] + m[2, 0]) / s
+    elif m[1, 1] > m[2, 2]:
+        s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
+        w = (m[0, 2] - m[2, 0]) / s
+        x = (m[0, 1] + m[1, 0]) / s
+        y = 0.25 * s
+        z = (m[1, 2] + m[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
+        w = (m[1, 0] - m[0, 1]) / s
+        x = (m[0, 2] + m[2, 0]) / s
+        y = (m[1, 2] + m[2, 1]) / s
+        z = 0.25 * s
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    if norm < 1e-9:
+        return 0.0, 0.0, 0.0, 1.0
+    return x / norm, y / norm, z / norm, w / norm
+
+
+def grasp_orientation(point_base: np.ndarray) -> tuple:
+    """
+    Return the (x, y, z, w) grasp orientation for a target point in base_link.
+
+    本函数修的是 M6 两个**几何性错误**，两个都靠"规划器说不可达"永远查不出来：
+    1. 旧实现只给"绕 Z 轴的 yaw"，而绕 Z 旋转不改变 Z 轴本身 —— 等于要求末端工具
+       Z 轴竖直朝上（口朝天）去够前方的箱子，六轴臂基本无解。
+    2. 修正 Z 轴后仍不可达：`X 轴朝上`需要末端滚转整整 180°，而 arm_joint_6 的限位是
+       ±3.05 rad（±174.7°），**差 5.3° 转不过去**（实测姿态残差恰好 0.0894 rad）。
+       平行夹爪上下对称，绕接近轴转 180° 物理上完全等价，且该姿态有精确解
+       （[0, 0.472, 1.699, 0, -0.6, 0]，位置误差 0.0 mm、姿态误差 0.0000）。
+       所以 X 轴取**世界竖直向下**。
+
+    正确做法是按工具坐标系定义构造姿态：
+      Z 轴 = 从基座指向目标的**水平接近方向**（手指沿 +Z 伸出，所以 Z 就是伸入方向）；
+      X 轴 = 世界竖直向下（掌板是 X-Y 平面上的板，X 竖直则掌板成一面竖墙正对箱子）；
+      Y 轴 = Z x X，即两指张开的方向，水平且与接近方向垂直。
+    """
+    point = np.asarray(point_base, dtype=np.float64)
+    approach = np.array([point[0], point[1], 0.0], dtype=np.float64)
+    norm = float(np.linalg.norm(approach))
+    if norm < 1e-9:
+        return 0.0, 0.0, 0.0, 1.0
+    approach = approach / norm
+
+    x_axis = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    y_axis = np.cross(approach, x_axis)
+    y_norm = float(np.linalg.norm(y_axis))
+    if y_norm < 1e-9:
+        return 0.0, 0.0, 0.0, 1.0
+    y_axis = y_axis / y_norm
+
+    rotation = np.column_stack((x_axis, y_axis, approach))
+    return rotation_to_quaternion(rotation)

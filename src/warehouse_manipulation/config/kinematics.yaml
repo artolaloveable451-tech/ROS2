@@ -7,5 +7,9 @@
 arm:
   kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
   kinematics_solver_search_resolution: 0.005
+  # 超时按官方模板给 0.05 s，但**尝试次数从 3 提到 20**：
+  # KDL 是数值解，每次尝试都换一个随机种子重启。机械臂起始停在六轴全零位（完全竖直
+  # 伸直 = 肘部奇点），3 次重启经常整片失败 —— M6 实测同一请求一次成功一次 -31。
+  # 次数调高只是多花几十毫秒，却能把奇点附近的成功率拉起来。
   kinematics_solver_timeout: 0.05
-  kinematics_solver_attempts: 3
+  kinematics_solver_attempts: 20

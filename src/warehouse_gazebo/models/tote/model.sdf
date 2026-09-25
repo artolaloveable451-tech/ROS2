@@ -10,11 +10,14 @@
     <link name="tote_link">
       <pose>0 0 0 0 0 0</pose>
       <inertial>
-        <mass>1.5</mass>
+        <!-- 0.6 kg = 空塑料周转箱（0.30x0.20x0.15 m）的真实量级。
+             原先写 1.5 kg 是"装满货"的重量，但抓取演示用的是空箱；过重的直接后果是
+             夹爪能夹住、抬起时却打滑（见 warehouse_robot.urdf.xacro 指面摩擦注释）。 -->
+        <mass>0.6</mass>
         <inertia>
-          <ixx>0.0072</ixx><ixy>0</ixy><ixz>0</ixz>
-          <iyy>0.0174</iyy><iyz>0</iyz>
-          <izz>0.0222</izz>
+          <ixx>0.003125</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>0.005625</iyy><iyz>0</iyz>
+          <izz>0.0065</izz>
         </inertia>
       </inertial>
       <visual name="visual">

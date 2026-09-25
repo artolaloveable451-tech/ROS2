@@ -112,8 +112,9 @@ ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
 
 ## 里程碑
 
-详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M4 完成并验收通过** → 下一步 M5（按用户要求暂停）。
+详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M0–M6 全部完成并验收通过**（下一步 M7 异常容错，按用户要求暂停）。
 限速已实测：导航全程 396 条采样，峰值 **0.500 m/s**，符合 PDF §4 的 0.5 m/s 要求。
+抓取已实测：周转箱被**真实抬离台面 0.079 m**（世界 z 0.375 → 0.454），不是"动作自报成功"。
 
 > **M4 期间踩到的三个流程坑（都已修，别再犯）**
 > 1. **改了镜像忘同步**：colcon 构建的是 `~/ros2_ws/src`，改完镜像必须 `up`，否则"改了个寂寞"（本轮犯了两次）。
@@ -123,6 +124,9 @@ ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
 >
 > 4. **补丁守卫别用"出现即已应用"**：本工程三次被**注释里的同名字符串**骗过（`setup.py` 入口、CMakeLists 的 `add_executable`、M5 的 `object_perception_node`），导致补丁静默跳过。守卫要匹配**真实代码行**（如行首正则 `(?m)^add_executable\(`）。
 > 5. **改完 URDF 必须单独校验**：colcon 构建**不解析 URDF**，`xacro` 展开 + XML 解析 + 逐连杆清点碰撞体，才是有效验证。（它在控制器与 `/cmd_vel` 之间）。
+> 6. **脱离运行环境做的"探针"会给出假结论**：M6 中我用 `/compute_ik` 单发起 move_group 做位姿扫描，16 个位姿**一律**返回 −21，我据此判定"运动学配置坏了 / 位姿都不可达"，连查了三轮。真相是探针**没起仿真**，`base_link` 在 TF 里根本不存在，move_group 日志原文是
+>    `TF Problem: "base_link" passed to lookupTransform argument target_frame does not exist.`
+>    —— 请求连运动学都没走到就被拒了。**教训：探针必须跑在与被测系统相同的运行环境里（TF/时钟/控制器都在位），否则测的是环境不是被测对象**；现象"与输入无关地全失败"本身就是环境问题的信号，不是几何问题的信号。
 
 M4 证据：`evidence/evidence-20260924-222629.txt`（构建 + 81 项测试全绿）、
 `evidence/nav-smoke-20260924-234615.log`（Nav2 六个生命周期节点 active；`NavigateToPose` SUCCEEDED；
@@ -139,6 +143,50 @@ M3 证据：`evidence/evidence-20260924-222251.txt`（构建 + 81 项测试全�
 `evidence/sim-smoke-20260924-222349.log`（仿真运行期 15/15 全通：`/clock` 32.7 Hz、`/scan` 9.4 Hz、
 `/imu/data_raw` 226 Hz、`/joint_states` 76.8 Hz、相机 11.9 Hz、深度 10.9 Hz；`/cmd_vel` 0.3 m/s
 持续 3 s 使 `/odom` 的 x 从 0 增至 **1.20 m**，四轮关节速度非零）。
+M6 证据：`evidence/grasp-smoke-20260925-231604.log`（`GraspBox` 一次成功：
+状态机 `OPEN_GRIPPER→PRE_GRASP→APPROACH→CLOSE→VERIFY_GRIP→LIFT→DONE`，
+闭合判定实测开口 **0.2999 m** ≈ 箱宽 0.30（接触确认），抬起后开口 0.3001（箱子仍在指间），
+**周转箱世界 z 0.375 → 0.454，被抬离台面 0.079 m**）。
+
+> ### M6 期间踩的坑（这条链上每一环都独立地骗过我一次，务必按顺序看）
+>
+> 1. **规划器参数**：MoveIt 的 OMPL 配置要按官方 `moveit_configs_utils/default_configs/` 给，
+>    而且是**扁平 + 单数** `planning_plugin`。只给命名空间化的 `ompl.planning_plugins` 时
+>    move_group 能力层会退回默认的 **CHOMP**，日志是
+>    `MoveGroup context using planning plugin chomp_interface/CHOMPPlanner` 加
+>    `Only joint-space goals are supported`，笛卡尔位姿目标 0.2 s 内被拒。
+> 2. **探针必须与运行环境一致**：脱离仿真单跑 move_group 做 IK 探针，`base_link` 没有 TF，
+>    请求一律返回 -21（FRAME_TRANSFORM_FAILURE）。我据此判定"运动学配置坏了"连查三轮——
+>    而 `-21` 与输入**无关**这个特征本身就说明是环境问题。
+> 3. **抓取姿态要按工具坐标系构造**：旧实现给"绕 Z 的 yaw"，而绕 Z 旋转不改变 Z 轴，
+>    等于要求工具 Z 轴竖直朝上，六轴臂无解。
+> 4. **掌板朝上会差 5.3 度转不过去**：`X 轴朝上`需要末端滚转 180°，而 `arm_joint_6` 限位
+>    ±3.05 rad（±174.7°）。平行夹爪上下对称，改成 `X 轴朝下`后是**精确解**
+>    （姿态误差 0.0000）。实测残差 0.0894 rad 恰好等于 5.12°，是同一个数。
+> 5. **空坐标系会截断相邻连杆推导**：`tool0` 无几何体，`arm_link_6` 与掌板实际紧贴却被当成
+>    碰撞对，FCL 因浮点边界**间歇性**报碰撞 → 同一位姿有时 0.02 s 规划成功、有时 40 ms 被拒。
+>    要在 SRDF 里补 `arm_link_6 <-> gripper_base_link` 的相邻关系。
+> 6. **传感器装在机械臂的作业空间里**：激光雷达原在车体中心线 (0.16, 0, 0.34)，
+>    抓取时腕部连杆正好扫过 → `laser_link <-> arm_link_4/5/6`。挪到前侧偏置
+>    (0.15, -0.14, 0.34)（**高度不变**，避免动到 M4 的扫描平面）。相机同理压在抬升走廊上，
+>    改由**站距**（0.47 m）把整个抓取动作推到相机 x 范围之外。
+> 7. **奇异位形只报 "Invalid goal state"，不带碰撞信息**：竖直上抬到 0.458 m 的逆解恰好是
+>    `j5≈0`（腕部奇异），KDL 找不到解。加 0.10 m 沿轴后退后 `j5≈-0.33`，立刻可规划。
+>    **"没有碰撞却非法"= 去查逆解是否落在奇异位形**。
+> 8. **夹爪控制器只执行一半命令**（`tools/gripper_check.py` 实测：命令 0.028 → 行程 0.014，
+>    严格线性）。所以"命令减实测"的欠程判据里恒定含 50% 系统偏差，空夹也会报"夹住了"。
+>    判据改成比较**净开口**，量纲一致且与控制器特性无关。
+> 9. **相机与箱顶等高会把目标点引到箱口上沿**：相机 z=0.45 恰等于周转箱顶面高度，
+>    检测框中心落在**顶面**上（实测 z=0.365/0.340），手爪只咬住箱子上沿几毫米，
+>    夹住后一抬就脱手（箱子掉到地上 z=0.10）。取样点下移 1/4 框高落到竖直侧面后，
+>    检测 z=0.308 ≈ 真值 0.30。
+> 10. **物证不能是自报的成功**：整条链会"看起来很成功"——状态机走完、`success=True`、
+>    关节变化 1.2 rad——而箱子 z 一动不动。验收脚本因此强制查询 Gazebo 侧的箱体位姿，
+>    要求抬升 > 0.05 m。
+>
+> **离线逆解分析工具 `tools/arm_workspace.py`**：用纯数学复现这条臂的正运动学
+> （已与 `/compute_fk` 逐位对齐），配阻尼最小二乘求逆解，秒级回答"这个位姿到底能不能到、
+> 是哪个关节卡住"，比反复起仿真发服务快两个数量级。M6 后半段的定位基本靠它。
 
 > **仿真运行的两个环境陷阱（都已修好并写进 launch 注释，勿回退）**
 > 1. `--headless-rendering` 在 WSL2 + OGRE2 下会让 Gazebo **abort**；改用 `-s`（server-only）
