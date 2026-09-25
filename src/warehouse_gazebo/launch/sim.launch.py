@@ -102,7 +102,10 @@ def generate_launch_description():
         name='spawn_warehouse_robot',
         output='screen',
         arguments=['-name', 'warehouse_robot', '-topic', '/robot_description',
-                   '-z', '0.02', '-allow_renaming', 'false'],
+                   '-x', LaunchConfiguration('spawn_x'),
+                   '-y', LaunchConfiguration('spawn_y'),
+                   '-z', '0.02', '-Y', LaunchConfiguration('spawn_yaw'),
+                   '-allow_renaming', 'false'],
     )
 
     # 控制器必须在模型插入之后才能绑定关节：
@@ -126,6 +129,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'verbose', default_value='2',
             description='Gazebo 日志级别 0-4'),
+        # 出生位姿：M5 需要让机器人面向货架（相机水平视场只有 ±34°）
+        DeclareLaunchArgument('spawn_x', default_value='0.0'),
+        DeclareLaunchArgument('spawn_y', default_value='0.0'),
+        DeclareLaunchArgument('spawn_yaw', default_value='0.0'),
     ]
 
     return LaunchDescription(declared_arguments + [

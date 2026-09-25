@@ -1,0 +1,31 @@
+# warehouse_perception 参数（PDF §6）
+#
+# HSV 阈值是按 models/tote/model.sdf 的材质（RGB 0.10/0.25/0.85 的蓝）估的：
+# OpenCV 的 H 是 0-179（色相环 0-360 折半），该材质落在 H≈100-120。
+# 换箱体颜色或换相机曝光后**必须重新标定**，否则会出现"人眼看着是蓝色、检测为零"。
+
+/object_perception_node:
+  ros__parameters:
+    label: blue_tote
+    base_frame: base_link
+    camera_frame: camera_optical_frame
+
+    colour_topic: /camera/color/image_raw
+    depth_topic: /camera/depth/image_raw
+    camera_info_topic: /camera/color/camera_info
+    detections_topic: /perception/detections
+    markers_topic: /perception/markers
+    service_name: /perception/detect_object
+
+    min_area_px: 250.0      # 小于这个像素面积的目标当噪声丢弃
+    depth_patch: 5          # 深度取 patch 中位数，抗空洞
+    depth_scale: 0.001      # 深度图单位是毫米 -> 米
+    tf_timeout_s: 0.2
+
+    # ---- HSV 阈值（H 0-179, S/V 0-255）----
+    hsv_h_min: 100
+    hsv_h_max: 130
+    hsv_s_min: 120
+    hsv_s_max: 255
+    hsv_v_min: 60
+    hsv_v_max: 255

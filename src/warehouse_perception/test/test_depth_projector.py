@@ -1,0 +1,91 @@
+"""Depth and 3D projection tests: the part that must be right for grasping."""
+
+import numpy as np
+import pytest
+
+from warehouse_perception.depth_projector import (
+    apply_transform,
+    back_project,
+    effective_depth_scale,
+    median_depth,
+    quaternion_to_rotation,
+    yaw_towards_camera,
+)
+
+
+def test_median_depth_ignores_zeros_and_returns_metres():
+    depth = np.array([[0, 0, 0], [0, 1500, 0], [0, 0, 0]], dtype=np.uint16)
+    assert median_depth(depth, u=1, v=1, patch=3, scale=0.001) == pytest.approx(1.5)
+
+
+def test_median_depth_is_robust_to_a_single_outlier():
+    depth = np.full((5, 5), 1000, dtype=np.uint16)
+    depth[2, 2] = 60000                     # 单个飞点
+    assert median_depth(depth, u=2, v=2, patch=5, scale=0.001) == pytest.approx(1.0)
+
+
+def test_median_depth_returns_none_for_all_invalid():
+    depth = np.zeros((5, 5), dtype=np.uint16)
+    assert median_depth(depth, u=2, v=2, patch=3) is None
+
+
+def test_median_depth_returns_none_for_empty_image():
+    assert median_depth(np.zeros((0, 0), dtype=np.uint16), u=0, v=0) is None
+
+
+def test_median_depth_handles_pixel_at_the_border():
+    depth = np.full((4, 4), 2000, dtype=np.uint16)
+    assert median_depth(depth, u=0, v=0, patch=5, scale=0.001) == pytest.approx(2.0)
+
+
+def test_back_project_centre_pixel_is_on_the_optical_axis():
+    point = back_project(320.0, 240.0, 2.0, fx=600.0, fy=600.0, cx=320.0, cy=240.0)
+    assert point == pytest.approx(np.array([0.0, 0.0, 2.0]))
+
+
+def test_back_project_offsets_follow_pinhole_geometry():
+    point = back_project(420.0, 240.0, 3.0, fx=600.0, fy=600.0, cx=320.0, cy=240.0)
+    # u - cx = 100 px，深度 3 m，fx 600 -> x = 0.5 m
+    assert point[0] == pytest.approx(0.5)
+    assert point[1] == pytest.approx(0.0)
+    assert point[2] == pytest.approx(3.0)
+
+
+def test_quaternion_identity_is_identity_matrix():
+    assert quaternion_to_rotation(0.0, 0.0, 0.0, 1.0) == pytest.approx(np.eye(3))
+
+
+def test_quaternion_yaw_90_degrees_rotates_x_to_y():
+    rotation = quaternion_to_rotation(0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4))
+    rotated = rotation @ np.array([1.0, 0.0, 0.0])
+    assert rotated == pytest.approx(np.array([0.0, 1.0, 0.0]), abs=1e-9)
+
+
+def test_quaternion_zero_norm_falls_back_to_identity():
+    assert quaternion_to_rotation(0.0, 0.0, 0.0, 0.0) == pytest.approx(np.eye(3))
+
+
+def test_apply_transform_translation_only():
+    point = apply_transform(np.array([1.0, 2.0, 3.0]), np.eye(3),
+                            np.array([0.2, 0.0, 0.3]))
+    assert point == pytest.approx(np.array([1.2, 2.0, 3.3]))
+
+
+def test_apply_transform_rotation_then_translation():
+    rotation = quaternion_to_rotation(0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4))
+    point = apply_transform(np.array([1.0, 0.0, 0.0]), rotation,
+                            np.array([0.0, 0.0, 0.1]))
+    assert point == pytest.approx(np.array([0.0, 1.0, 0.1]), abs=1e-9)
+
+
+def test_yaw_towards_camera_points_along_the_target():
+    assert yaw_towards_camera(np.array([1.0, 0.0, 0.0])) == pytest.approx(0.0)
+    assert yaw_towards_camera(np.array([0.0, 1.0, 0.0])) == pytest.approx(np.pi / 2)
+    assert yaw_towards_camera(np.array([-1.0, 0.0, 0.0])) == pytest.approx(np.pi)
+
+
+def test_depth_scale_depends_on_encoding():
+    """32FC1 is already in metres; 16UC1 needs the millimetre factor."""
+    assert effective_depth_scale('32FC1', 0.001) == pytest.approx(1.0)
+    assert effective_depth_scale('16UC1', 0.001) == pytest.approx(0.001)
+    assert effective_depth_scale('mono16', 0.001) == pytest.approx(0.001)
