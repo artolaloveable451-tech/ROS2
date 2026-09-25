@@ -100,6 +100,22 @@ foreach ($file in $pyFiles) {
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
         $lineNo = $i + 1
+        # E302：顶层 def/class 之前需要两个空行（flake8 会报，本预检此前漏了这条）
+        if ($line -match '^(def|class|async def) ') {
+            $blankBefore = 0
+            $j = $i - 1
+            while ($j -ge 0) {
+                $trimmed = $lines[$j].Trim()
+                if ($trimmed -eq '') { $blankBefore++; $j--; continue }
+                if ($trimmed.StartsWith('#') -or $trimmed.StartsWith('@')) { $j--; continue }
+                if ($lines[$j] -match '^\s') { $j--; continue }
+                if ($trimmed -notmatch '[A-Za-z0-9_]') { $j--; continue }   # 缩进行：装饰器/表达式续行
+                break
+            }
+            if ($i -gt 0 -and $blankBefore -lt 2) {
+                Add-Problem $file.FullName $lineNo 'E302' "顶层定义前需 2 个空行（实际 $blankBefore）"
+            }
+        }
 
         if ($line.Length -gt $maxLineLength) {
             Add-Problem $file.FullName $lineNo 'E501' "行长 $($line.Length) > $maxLineLength"

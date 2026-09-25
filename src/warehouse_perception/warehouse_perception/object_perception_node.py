@@ -122,7 +122,8 @@ class ObjectPerceptionNode(Node):
     def _on_depth(self, message: Image) -> None:
         try:
             encoding = '16UC1' if message.encoding in ('16UC1', 'mono16') else '32FC1'
-            self._depth_scale_effective = effective_depth_scale(message.encoding, self._depth_scale)
+            self._depth_scale_effective = effective_depth_scale(
+                message.encoding, self._depth_scale)
             self._depth = self._bridge.imgmsg_to_cv2(message, desired_encoding=encoding)
         except Exception as exc:
             self.get_logger().warn(f'深度图转换失败: {exc}')

@@ -39,6 +39,7 @@ def effective_depth_scale(encoding: str, configured_scale: float) -> float:
         return 1.0
     return configured_scale
 
+
 def back_project(u: float, v: float, depth_m: float,
                  fx: float, fy: float, cx: float, cy: float) -> np.ndarray:
     """Project a pixel plus depth into the camera optical frame (x right, y down, z forward)."""
