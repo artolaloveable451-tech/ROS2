@@ -19,7 +19,7 @@ MOVEIT_LOG="$EVID/grasp-moveit-$TS.log"
 SERVER_LOG="$EVID/grasp-server-$TS.log"
 
 SPAWN_X="${SPAWN_X:-4.8}"
-SPAWN_Y="${SPAWN_Y:-0.4}"
+SPAWN_Y="${SPAWN_Y:--0.85}"
 SPAWN_YAW="${SPAWN_YAW:--1.5708}"
 
 mkdir -p "$EVID"

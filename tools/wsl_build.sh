@@ -49,6 +49,18 @@ echo "TESTRESULT_RC=$TESTRESULT_RC" | tee -a "$SUMMARY"
 # 运行期核对：按精确包名逐个查，不用 grep '^warehouse_'（会误匹配系统自带的 warehouse_ros）
 source install/setup.bash 2>/dev/null || true
 
+echo "--- xacro 校验（colcon 不解析 URDF，损坏的 xacro 能一路绿到 launch 才炸）---" | tee -a "$SUMMARY"
+XACRO_FAIL=0
+for x in $(find src -name "*.xacro" | sort); do
+  if xacro "$x" > /dev/null 2>/tmp/_xacro.err; then
+    echo "  OK   $x" | tee -a "$SUMMARY"
+  else
+    echo "  FAIL $x" | tee -a "$SUMMARY"
+    head -3 /tmp/_xacro.err | tee -a "$SUMMARY"
+    XACRO_FAIL=$((XACRO_FAIL + 1))
+  fi
+done
+
 echo "--- 8 个包在环境中是否可见 ---" | tee -a "$SUMMARY"
 PKG_MISSING=0
 for p in $PKGS; do
@@ -77,7 +89,7 @@ for p in warehouse_imu warehouse_perception warehouse_task_manager warehouse_man
 done
 
 VERDICT=1
-if [ "$BUILD_RC" -eq 0 ] && [ "$TEST_RC" -eq 0 ] && [ "$TESTRESULT_RC" -eq 0 ] && [ "$PKG_MISSING" -eq 0 ]; then
+if [ "$BUILD_RC" -eq 0 ] && [ "$TEST_RC" -eq 0 ] && [ "$TESTRESULT_RC" -eq 0 ] && [ "$PKG_MISSING" -eq 0 ] && [ "$XACRO_FAIL" -eq 0 ]; then
   VERDICT=0
 fi
 

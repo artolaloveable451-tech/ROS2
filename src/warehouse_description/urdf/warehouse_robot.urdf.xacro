@@ -39,11 +39,15 @@
   <xacro:property name="imu_y" value="0.00"/>
   <xacro:property name="imu_z" value="0.05"/>
 
-  <!-- RGB-D 相机：车体前部，俯角向下看货架中层 -->
+  <!-- RGB-D 相机：车体前部。
+       安装位姿是**按抓取几何反推**的（M6 实测教训）：
+       机械臂总长 0.68 m，抓取站距约 0.5 m；相机若装在 0.30 m 且带俯角，
+       在这个距离上看不到货架层（0.4~0.9 m 高）的目标 —— 相机与臂必须有共同可达区。
+       抬高到 0.45 m 并略上仰后，0.5 m 处 0.375~0.9 m 高的目标都落在垂直视场内。 -->
   <xacro:property name="camera_x"     value="0.20"/>
   <xacro:property name="camera_y"     value="0.00"/>
-  <xacro:property name="camera_z"     value="0.30"/>
-  <xacro:property name="camera_pitch" value="-0.15"/>
+  <xacro:property name="camera_z"     value="0.45"/>
+  <xacro:property name="camera_pitch" value="0.10"/>
 
   <!-- 2D 激光：前方偏上，扫货架与通道 -->
   <xacro:property name="laser_x" value="0.16"/>
@@ -53,7 +57,10 @@
   <!-- 6 轴臂安装位与各段长度 -->
   <xacro:property name="arm_x" value="-0.10"/>
   <xacro:property name="arm_y" value="0.00"/>
-  <xacro:property name="arm_z" value="0.09"/>
+    <!-- 臂座必须装在底盘**顶面**（chassis_height）：装在底盘盒体内会让第一段臂与之相交，
+       MoveIt 会以 "Start state appears to be in collision ... base_link <-> arm_link_1"
+       拒绝规划（M6 实测）。注意：XML 里不能用 # 注释，必须用这种形式。 -->
+  <xacro:property name="arm_z" value="${chassis_height}"/>
   <xacro:property name="arm_link1_len" value="0.08"/>
   <xacro:property name="arm_link2_len" value="0.20"/>
   <xacro:property name="arm_link3_len" value="0.18"/>

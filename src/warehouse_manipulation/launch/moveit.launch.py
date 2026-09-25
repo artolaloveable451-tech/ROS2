@@ -87,8 +87,17 @@ def generate_launch_description():
                     'execution_duration_monitoring': True,
                 },
             },
-            load_yaml(os.path.join(config_dir, 'kinematics.yaml')),
-            load_yaml(os.path.join(config_dir, 'joint_limits.yaml')),
+            # MoveIt 要求这两个文件挂在特定命名空间下：
+            #   kinematics.yaml   -> robot_description_kinematics.<group>.*
+            #   joint_limits.yaml -> robot_description_planning.joint_limits.*
+            # 直接平铺传入时参数不会出现在期望的命名空间里 —— 表现为 /compute_ik 一律 NO_IK_SOLUTION
+            # （M6 实测：三个探针全 -21，排查后发现 robot_description_kinematics 未设置）。
+            {
+                'robot_description_kinematics': load_yaml(
+                    os.path.join(config_dir, 'kinematics.yaml')),
+                'robot_description_planning': load_yaml(
+                    os.path.join(config_dir, 'joint_limits.yaml')),
+            },
             load_yaml(os.path.join(config_dir, 'moveit_controllers.yaml')),
         ],
     )

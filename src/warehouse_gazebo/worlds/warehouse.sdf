@@ -157,5 +157,24 @@
       <pose>1.6 2.2 0 0 0 0</pose>
     </model>
 
+    <!-- ==================== 拣选工位：托盘 + 低层周转箱 ====================
+         为什么要这个托盘：机械臂总长只有 0.68 m，而货架底层箱体在 0.64 m 高、
+         需要约 0.5 m 站距才够得着 —— 几何上够不到。托盘把箱体降到
+         相机与机械臂**共同**可达的高度（0.375 m），这是 M6 实测标定后加的。 -->
+    <model name="pallet_picking">
+      <static>true</static>
+      <link name="pallet">
+        <pose>4.8 -1.35 0.15 0 0 0</pose>
+        <visual name="v"><geometry><box><size>0.45 0.35 0.30</size></box></geometry>
+          <material><ambient>0.30 0.25 0.15 1</ambient><diffuse>0.45 0.38 0.25 1</diffuse></material></visual>
+        <collision name="c"><geometry><box><size>0.45 0.35 0.30</size></box></geometry></collision>
+      </link>
+    </model>
+    <include>
+      <uri>model://tote</uri>
+      <name>tote_picking</name>
+      <pose>4.8 -1.35 0.375 0 0 0</pose>
+    </include>
+
   </world>
 </sdf>
