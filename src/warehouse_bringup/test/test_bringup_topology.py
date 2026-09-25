@@ -34,23 +34,28 @@ EXPECTED_ARGUMENTS = {
     'start_task_manager',
 }
 
-# 已接线的子系统清单：M1 = 车体描述，M2 = IMU，M3 = 底盘驱动 + Gazebo 仿真
+# 已接线的子系统清单：M1 车体描述、M2 IMU、M3 底盘驱动 + Gazebo、M4 Nav2、M5 视觉感知
 WIRED_SUBSYSTEM_FILES = {
     'description.launch.py',
     'imu.launch.py',
     'base_driver.launch.py',
     'sim.launch.py',
+    'nav2.launch.py',
+    'perception.launch.py',
 }
 
 LAUNCH_FILE_NAME = 'bringup.launch.py'
 LAUNCH_FILE_PATTERN = re.compile(r'([A-Za-z0-9_]+\.launch\.py)')
 
-# 每个子系统展开后必须出现的节点（子系统名 -> 节点包名）
+# 每个子系统展开后必须出现的节点包名；None 表示该 launch 只是"组合封装"
+# （nav2.launch.py 转发官方 nav2_bringup，自身不声明 Node）
 EXPECTED_NODE_PACKAGES = {
     'description.launch.py': 'robot_state_publisher',
     'imu.launch.py': 'warehouse_imu',
     'base_driver.launch.py': 'warehouse_bringup',
     'sim.launch.py': 'ros_gz_bridge',
+    'nav2.launch.py': None,
+    'perception.launch.py': 'warehouse_perception',
 }
 
 
@@ -150,9 +155,17 @@ def test_wired_subsystem_really_brings_up_its_node(launch_description, file_name
     included = source.try_get_launch_description_without_context()
     assert included is not None, f'{file_name} 无法在无上下文条件下解析'
 
+    expected_package = EXPECTED_NODE_PACKAGES[file_name]
+    if expected_package is None:
+        # 组合封装型子系统（nav2.launch.py 转发官方 nav2_bringup）自身没有 Node，
+        # 必须真的转发一个 include 出去，否则就是"空壳接线"
+        inner_includes = [e for e in included.entities
+                          if isinstance(e, IncludeLaunchDescription)]
+        assert inner_includes, f'{file_name} 声明为组合封装，但展开后没有任何 include'
+        return
+
     node_packages = [entity.node_package for entity in included.entities
                      if isinstance(entity, Node)]
-    expected_package = EXPECTED_NODE_PACKAGES[file_name]
     assert expected_package in node_packages, (
         f'{file_name} 应启动 {expected_package}，实际为: {node_packages}')
 

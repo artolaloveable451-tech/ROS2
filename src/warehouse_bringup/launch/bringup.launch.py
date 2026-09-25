@@ -58,9 +58,26 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('start_gazebo')),
     )
 
-    # 以下子系统的开关在 M1 就固定下来（契约先行），接线按里程碑推进：
-    #   M4  start_nav2           -> warehouse_bringup/launch/nav2.launch.py
-    #   M5  start_perception     -> warehouse_perception/launch/perception.launch.py
+    # 导航（M4）：官方 nav2_bringup 的组合封装 + 我们的参数与地图
+    navigation = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution([bringup_share, 'launch', 'nav2.launch.py'])
+        ]),
+        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        condition=IfCondition(LaunchConfiguration('start_nav2')),
+    )
+
+    # 视觉感知（M5）：RGB-D 检测 -> base_link 下的 3D 位姿
+    perception = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution(
+                [FindPackageShare('warehouse_perception'), 'launch', 'perception.launch.py'])
+        ]),
+        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        condition=IfCondition(LaunchConfiguration('start_perception')),
+    )
+
+    # 尚未接线的子系统（开关已在 M1 声明，接线随里程碑推进）：
     #   M6  start_moveit         -> warehouse_manipulation/launch/moveit.launch.py
     #   M8  start_task_manager   -> warehouse_task_manager/launch/task_manager.launch.py
 
@@ -85,7 +102,7 @@ def generate_launch_description():
             description='[M3] 启动 Gazebo 仿真、传感器桥接与 ros2_control'),
         DeclareLaunchArgument(
             'gazebo_headless', default_value='true',
-            description='[M3] Gazebo 无头运行（server-only + 离屏渲染）'),
+            description='[M3] Gazebo 无头运行（server-only；渲染走 DISPLAY）'),
         DeclareLaunchArgument(
             'start_nav2', default_value='false',
             description='[M4] 启动 Nav2 导航栈'),
@@ -100,4 +117,6 @@ def generate_launch_description():
             description='[M8] 启动任务调度节点'),
     ]
 
-    return LaunchDescription(declared_arguments + [description, imu, base_driver, simulation])
+    return LaunchDescription(declared_arguments + [
+        description, imu, base_driver, simulation, navigation, perception,
+    ])
