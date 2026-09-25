@@ -45,6 +45,19 @@ setsid ros2 launch warehouse_bringup bringup.launch.py \
 SIM_PID=$!
 say "1) 仿真 + 感知已启动（pid=$SIM_PID）"
 
+CAM_READY=0
+for _ in $(seq 1 40); do
+  sleep 2
+  if timeout 8 ros2 topic hz /camera/color/image_raw 2>/dev/null | grep -qm1 'average rate'; then
+    CAM_READY=1
+    break
+  fi
+done
+say "   相机就绪=$CAM_READY"
+if [ "$CAM_READY" -ne 1 ]; then
+  say "--- 相机没出图，先看仿真侧日志 ---"
+  tail -n 15 "$SIM_LOG" | tee -a "$LOG"
+fi
 DET_READY=0
 for _ in $(seq 1 60); do
   sleep 2
@@ -70,7 +83,7 @@ for _ in $(seq 1 40); do
 done
 say "   move_group 就绪=$MOVEIT_READY"
 
-setsid ros2 run warehouse_manipulation grasp_action_server --ros-args -p use_sim_time:=true \
+setsid ros2 launch warehouse_manipulation grasp.launch.py use_sim_time:=true \
   > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 say "3) 抓取动作服务器已启动（pid=$SERVER_PID）"
