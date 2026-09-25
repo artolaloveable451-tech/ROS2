@@ -119,7 +119,10 @@ ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
 > 1. **改了镜像忘同步**：colcon 构建的是 `~/ros2_ws/src`，改完镜像必须 `up`，否则"改了个寂寞"（本轮犯了两次）。
 > 2. **改配置必须重新构建**：`install(DIRECTORY)` 是复制而非符号链接，只 `up` 不 `build`，Nav2 读到的还是旧参数。
 > 3. **验收脚本自己能挂死**：`ros2 lifecycle get` 在服务不可用时会永久阻塞，必须 `timeout` 包裹。
-> 另外：DWB 的 `max_vel_x` 不是唯一限速点，**`velocity_smoother` 的 `max_velocity` 数组**才是最终闸门（它在控制器与 `/cmd_vel` 之间）。
+> 另外：DWB 的 `max_vel_x` 不是唯一限速点，**`velocity_smoother` 的 `max_velocity` 数组**才是最终闸门
+>
+> 4. **补丁守卫别用"出现即已应用"**：本工程三次被**注释里的同名字符串**骗过（`setup.py` 入口、CMakeLists 的 `add_executable`、M5 的 `object_perception_node`），导致补丁静默跳过。守卫要匹配**真实代码行**（如行首正则 `(?m)^add_executable\(`）。
+> 5. **改完 URDF 必须单独校验**：colcon 构建**不解析 URDF**，`xacro` 展开 + XML 解析 + 逐连杆清点碰撞体，才是有效验证。（它在控制器与 `/cmd_vel` 之间）。
 
 M4 证据：`evidence/evidence-20260924-222629.txt`（构建 + 81 项测试全绿）、
 `evidence/nav-smoke-20260924-234615.log`（Nav2 六个生命周期节点 active；`NavigateToPose` SUCCEEDED；

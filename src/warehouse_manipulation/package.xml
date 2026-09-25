@@ -21,6 +21,13 @@
       control_msgs, sensor_msgs, geometry_msgs, tf2_ros, tf2_geometry_msgs, warehouse_msgs
   -->
 
+  <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
+  <depend>moveit_ros_planning_interface</depend>
+  <depend>moveit_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
   <exec_depend>moveit_ros_move_group</exec_depend>
   <exec_depend>moveit_planners_ompl</exec_depend>
   <exec_depend>controller_manager</exec_depend>
