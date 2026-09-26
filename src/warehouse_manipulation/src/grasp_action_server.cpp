@@ -49,9 +49,12 @@ public:
   {
     // 参数默认值刻意保守：宁可慢一点，也不要撞货架（PDF §7 的安全要求）
     open_position_ = declare_parameter("open_position", 0.0);
-    // 命令要按实测的"半程"特性补偿（tools/gripper_check.py 量过：命令与行程严格线性，
-    // 但每根指只走命令的一半）。要让净开口合到箱子宽度 0.30，需要命令 0.34-0.30=0.04；
-    // 这里给 0.056，即命令层面多压 16 mm，用来产生夹紧力（实际会停在接触位置）。
+    // 命令要按实测补偿（tools/gripper_check.py：行程与命令线性但只有一半）。
+    // 取 0.056 是**实测定标值**：接触确认开口 0.2999（≈箱宽 0.30，真接触），抬起时把箱子
+    // 带离托盘 0.0415 m。更大反而更糟 —— 实测 0.075 会让指压穿箱面（开口 0.1913，
+    // 比箱宽小 5.4 cm/侧）且抬不起来，说明该仿真接触模型下"压得越紧越好"并不成立。
+    // 命令也必须明显小于 URDF 行程上限（0.07），否则被限位钳制后两指只会刚好贴住箱面
+    // （实测开口 0.3050，差 2.5 mm 没接触），抬起必打滑。
     closed_position_ = declare_parameter("closed_position", 0.056);
     finger_open_gap_ = declare_parameter("finger_open_gap", 0.34);
     tool_stand_off_ = declare_parameter("tool_stand_off", 0.058);
@@ -313,11 +316,12 @@ private:
       }
 
       ReportState(goal_handle, "LIFT", 0.9F);
-      // 抬起 = 沿工具轴后退 lift_retreat_ + 竖直上升 lift_height_，而不是单纯竖直上抬：
-      // 本臂在"水平前伸 + 竖直抬到 0.458 m"处的逆解恰好落在**腕部奇异位形**（j5≈0，
-      // 离线逆解分析给出 [0, 0.584, 0.947, 0, 0.04, 0]），KDL 数值求解在奇异点找不到解，
-      // 规划器只报 "Invalid goal state" 且**不含任何碰撞信息** —— 极易误判成碰撞问题。
-      // 加 0.10 m 后退后解变成 j5≈-0.33，远离奇异；同时也把箱子从托盘上拖离，物证更明确。
+      // 抬起 = 沿工具轴后退 lift_retreat_ + 竖直上升 lift_height_。为什么不是单纯竖直上抬：
+      // 竖直上抬（工具 z 0.308 -> 0.388）**离线逆解是存在的**（tools/arm_workspace.py 给出
+      // j5≈-0.20），但实测规划器连续三次都失败（每次耗满 10 s 搜索）—— 逆解存在不等于
+      // 存在一条无碰撞的可行路径。叠加 0.10 m 沿轴后退后立刻可规划，且箱子被整体带离托盘。
+      // 更早还踩过一次：竖直抬到 0.458 时逆解恰落在腕部奇异（j5≈0.04），规划器只报
+      // "Invalid goal state" 且**不含碰撞信息**，极易误判成碰撞问题。
       const auto lifted = OffsetWorldZ(OffsetAlongTool(tool_pose, -lift_retreat_),
         lift_height_);
       if (!MoveTo(lifted, "抬起")) {
@@ -354,7 +358,7 @@ private:
   double tool_stand_off_{0.058};
   double approach_retreat_{0.10};
   double lift_height_{0.08};
-  double lift_retreat_{0.10};
+  double lift_retreat_{0.0};
   double grip_contact_threshold_{0.005};
   int max_attempts_{3};
   double velocity_scaling_{0.2};

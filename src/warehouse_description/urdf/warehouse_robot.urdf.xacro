@@ -92,7 +92,11 @@
   <xacro:property name="gripper_finger_height" value="0.05"/>
   <xacro:property name="gripper_palm_width" value="0.38"/>
   <xacro:property name="gripper_finger_offset" value="0.18"/>
-  <xacro:property name="gripper_finger_stroke" value="0.035"/>
+  <!-- 行程上限必须**明显大于**抓取节点下发的闭合命令（0.056），否则命令会被关节限位钳制：
+       实测（M6 复验）限位 0.035 时，命令 0.056 被钳到 0.035，两指各只走 0.0175，
+       内侧面停在 ±0.1525 而箱面在 ±0.15 —— **差 2.5 mm 没碰到箱子**，夹爪"夹住了"的判定
+       其实是空夹响应，抬起时箱子纹丝不动。这是抓取时好时坏（0.3050 vs 0.2999）的根源。 -->
+  <xacro:property name="gripper_finger_stroke" value="0.07"/>
 
   <!-- ==================== 惯性宏 ==================== -->
   <xacro:macro name="box_inertia" params="m x y z">

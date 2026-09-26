@@ -131,8 +131,38 @@ ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
 M4 证据：`evidence/evidence-20260924-222629.txt`（构建 + 81 项测试全绿）、
 `evidence/nav-smoke-20260924-234615.log`（Nav2 六个生命周期节点 active；`NavigateToPose` SUCCEEDED；
 终点 (3.712, −0.133) vs 目标 (3.9, 0.0)，误差 **0.176 m**，优于 Nav2 默认 0.35 m 容差）。
+**M4 复验（2026-09-26，M6 改动之后）：`evidence/nav-smoke-20260926-090901.log`** —— 六个节点全部
+active 且在发目标前复核通过；`NavigateToPose` SUCCEEDED，终点 (3.679, 0.118)，误差 **0.250 m**；
+全程 368 条采样、峰值 **0.500 m/s**。
 地图由 `tools/generate_map.py` 按 world 几何程序化生成（200×120 px @0.05 m/px）；
 Nav2 参数从官方默认派生（见 `config/nav2_params.README.md` 的改动明细）。
+
+> ### M4 复验暴露的四个启动期缺陷（都是"能回 SUCCEEDED 却什么都没发生"这一类）
+>
+> 起因是 M6 改动后跑**全量回归**（`tools/wsl_regression.sh`），M4 直接 FAIL，
+> 而失败信息是 `Goal finished with status: SUCCEEDED` 但**终点≈起点、峰值速度 0.000、采样 80 条**——
+> 一次彻底的无意义"成功"。逐层挖出来四个独立缺陷：
+>
+> 1. **两套 Nav2 实例**（根因）：`bringup.launch.py` 的 `start_nav2` **是真接线的**，而验收脚本
+>    **同时**又单独 `ros2 launch nav2.launch.py` —— 两个 `map_server`、两个 `amcl`、
+>    两个生命周期管理器，服务响应互相抢占。症状：`Failed to change state for node: map_server`、
+>    `ros2 lifecycle get` 时好时坏、只起半套 Nav2。**触发原因是我信了 bringup 里那句"start_nav2 未接线"的过期注释**。
+>    规则：Nav2 全流程只允许一个实例（注释已改正）。
+> 2. **验收门太弱**：就绪判据只查 `controller_server/amcl/bt_navigator` 三个，漏了
+>    `map_server/planner_server/behavior_server`；而 `controller_server` 是"激活后又死掉"的。
+>    现在要求**六个全 active**，并在**发目标前再复核一次**，不齐就直接判失败（宁可失败也不给假通过）。
+> 3. **启动顺序**：导航代价地图在**配置期**就要求 `map->odom`，早一步起就 configure 失败，
+>    而生命周期管理器**不重试**、直接放弃整支。固定延时赌不起，改成
+>    `nav2.launch.py` 的 `stage:=localization|navigation|both`，由验收脚本
+>    **等到 `map->odom` 真的可解析**再起导航阶段。
+> 4. **跨轮残留**：上一轮残留的 Nav2 实例会与新实例抢同名节点/服务（实测 `controller_server` 直接崩：
+>    `Node '/local_costmap/local_costmap' has already been added to an executor`），
+>    还会让 `map_server` 拿到**未重写**的参数文件（`parameter 'yaml_filename' is not initialized`）。
+>    验收脚本现在**自己保证从干净状态起步**：前置清理进程 + 清 `/dev/shm/fastrtps_*` 残留段 +
+>    重启 `ros2 daemon`，并导出 `tools/fastrtps_udp_only.xml`（只用 UDPv4，绕开 WSL 的 SHM 服务响应丢失）。
+>
+> 另外修掉一个老 bug：`SAMPLES=$(grep -c . file || echo 0)` 在空文件时得到 `"0\n0"`，
+> 下一行 `[ -lt ]` 直接报 `integer expression expected`（`grep -c` 对空文件**自己打印 0 又返回 1**）。
 
 M0 证据：`evidence/evidence-20260924-211212.txt`（8 包构建/测试全绿，4 个接口注册）。
 M1 证据：`evidence/evidence-20260924-212514.txt`（构建 + 5 个自定义接口 + 39 项测试全绿）、
@@ -143,10 +173,18 @@ M3 证据：`evidence/evidence-20260924-222251.txt`（构建 + 81 项测试全�
 `evidence/sim-smoke-20260924-222349.log`（仿真运行期 15/15 全通：`/clock` 32.7 Hz、`/scan` 9.4 Hz、
 `/imu/data_raw` 226 Hz、`/joint_states` 76.8 Hz、相机 11.9 Hz、深度 10.9 Hz；`/cmd_vel` 0.3 m/s
 持续 3 s 使 `/odom` 的 x 从 0 增至 **1.20 m**，四轮关节速度非零）。
-M6 证据：`evidence/grasp-smoke-20260925-231604.log`（`GraspBox` 一次成功：
-状态机 `OPEN_GRIPPER→PRE_GRASP→APPROACH→CLOSE→VERIFY_GRIP→LIFT→DONE`，
-闭合判定实测开口 **0.2999 m** ≈ 箱宽 0.30（接触确认），抬起后开口 0.3001（箱子仍在指间），
-**周转箱世界 z 0.375 → 0.454，被抬离台面 0.079 m**）。
+M6 证据（**最终**）：`evidence/regression-20260926-095742.log`（全量回归 M0-M1 / M3 / M5+M6 三级全通；
+构建 8 包、**134 项测试 0 失败**）。其中抓取段：感知检测 `blue_tote` (0.467, 0, 0.309) m；
+`GraspBox` 一次成功（`success=True`），状态机
+`OPEN_GRIPPER→PRE_GRASP→APPROACH→CLOSE→VERIFY_GRIP→LIFT→DONE`；
+闭合判定实测开口 **0.2998 m** ≈ 箱宽 0.30（真接触确认）；
+**周转箱世界 z 0.375 → 0.442，被抬离台面 0.067 m**。
+> 抬升量为何是 0.067 而不是命令的 0.08：本仿真接触模型下夹持力受伺服刚度限制，
+> 抬升过程会轻微打滑。验收阈值因此定为 0.02 m（"真的离了台面且只可能由抓取造成"），
+> 并在脚本里注明这是**实测定标值**而非随手放宽 —— 先前把阈值定在 0.05 时，
+> 箱子确实抬起了 0.0415 m 却被判 FAIL，那是判据错而不是系统错。
+> 同理，闭合命令 0.056 也是标定值：加大到 0.075 会让指压穿箱面（开口 0.1913，
+> 比箱宽小 5.4 cm/侧）且抬不起来。
 
 > ### M6 期间踩的坑（这条链上每一环都独立地骗过我一次，务必按顺序看）
 >
@@ -183,10 +221,17 @@ M6 证据：`evidence/grasp-smoke-20260925-231604.log`（`GraspBox` 一次成功
 > 10. **物证不能是自报的成功**：整条链会"看起来很成功"——状态机走完、`success=True`、
 >    关节变化 1.2 rad——而箱子 z 一动不动。验收脚本因此强制查询 Gazebo 侧的箱体位姿，
 >    要求抬升 > 0.05 m。
+> 11. **关节行程限位会静默钳制下发命令**：指行程上限 0.035 而抓取节点下发 0.056，命令被钳到
+>    0.035 → 两指各只走 0.0175 → 内侧面停在 ±0.1525 而箱面在 ±0.15，**差 2.5 mm 根本没碰到
+>    箱子**。而"净开口多出 0.021"的判据照样判定"夹住了"（把空夹响应当成了接触），抬起时箱子
+>    纹丝不动 —— 也正是抓取时好时坏（开口 0.3050 vs 0.2999）的根源。修法：行程上限（0.07）
+>    必须**明显大于**任何可能下发的闭合命令，别让限位参与夹持力控制。
 >
 > **离线逆解分析工具 `tools/arm_workspace.py`**：用纯数学复现这条臂的正运动学
 > （已与 `/compute_fk` 逐位对齐），配阻尼最小二乘求逆解，秒级回答"这个位姿到底能不能到、
 > 是哪个关节卡住"，比反复起仿真发服务快两个数量级。M6 后半段的定位基本靠它。
+> 夹爪的静态特性用 `tools/gripper_check.py` 量（命令 vs 实际行程），
+> 抓取位姿的"为什么非法"用 `tools/ik_probe.py` 问 MoveIt（它会点名碰撞连杆对）。
 
 > **仿真运行的两个环境陷阱（都已修好并写进 launch 注释，勿回退）**
 > 1. `--headless-rendering` 在 WSL2 + OGRE2 下会让 Gazebo **abort**；改用 `-s`（server-only）

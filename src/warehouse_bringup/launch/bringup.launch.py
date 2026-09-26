@@ -77,9 +77,25 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('start_perception')),
     )
 
-    # 尚未接线的子系统（开关已在 M1 声明，接线随里程碑推进）：
-    #   M6  start_moveit         -> warehouse_manipulation/launch/moveit.launch.py
+    # 机械臂规划（M6）：move_group。默认关闭 —— 抓取链需要它时显式打开，
+    # 否则每次只跑导航也要多背一个 MoveIt 进程
+    moveit = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution(
+                [FindPackageShare('warehouse_manipulation'), 'launch', 'moveit.launch.py'])
+        ]),
+        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        condition=IfCondition(LaunchConfiguration('start_moveit')),
+    )
+
+    # 任务调度（M8）：尚未接线，开关已在 M1 声明
     #   M8  start_task_manager   -> warehouse_task_manager/launch/task_manager.launch.py
+    #
+    # 重要：start_nav2 是**真接线**的（会拉起一整套 Nav2）。调用方不要"既传 start_nav2:=true
+    # 又单独 ros2 launch nav2.launch.py" —— 那会起两套 Nav2（两个 map_server、两个 amcl、
+    # 两个生命周期管理器），服务响应互相抢占，症状是 "Failed to change state for node:
+    # map_server"、ros2 lifecycle get 时好时坏、Nav2 只起一半却仍对导航目标回 SUCCEEDED。
+    # 规则：**Nav2 全流程只允许一个实例**。（本节注释曾写成"未接线"，害验收脚本踩过这个坑。）
 
     declared_arguments = [
         DeclareLaunchArgument(
@@ -118,5 +134,5 @@ def generate_launch_description():
     ]
 
     return LaunchDescription(declared_arguments + [
-        description, imu, base_driver, simulation, navigation, perception,
+        description, imu, base_driver, simulation, navigation, perception, moveit,
     ])

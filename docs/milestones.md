@@ -31,9 +31,9 @@ M3 完成（构建 81 项测试全绿 + 仿真运行期 15/15 通过）；
 | M1 架构与拓扑 | 完成 | `evidence/smoke-20260924-212756.log` | 节点/话题/三条 TF 链全连通 |
 | M2 IMU | 完成 | `evidence/smoke-20260924-214324.log` | 100 Hz、accel.z≈9.8、四元数范数 1.0 |
 | M3 Gazebo | 完成 | `evidence/sim-smoke-20260924-222349.log` | 15/15 全通；`/cmd_vel` 0.3 m/s×3 s → `/odom` x=1.20 m |
-| M4 Nav2 | 完成（布局改动后**已回验**） | `evidence/nav-smoke-20260925-231714.log` | `NavigateToPose` SUCCEEDED，误差 0.260 m（<0.35），峰值 0.500 m/s |
-| M5 视觉 | 完成 | `evidence/grasp-smoke-20260925-231604.log`（同一次运行内含检测段） | 检测 `blue_tote` 位姿 (0.468, 0, 0.308) m，距离 0.281 m |
-| M6 抓取 | **完成** | `evidence/grasp-smoke-20260925-231604.log` | 一次成功；接触确认开口 0.2999 ≈ 箱宽 0.30；**箱子被抬离台面 0.079 m** |
+| M4 Nav2 | 完成（M6 之后**全量回归复验通过**） | `evidence/nav-smoke-20260926-090901.log` | 六个生命周期节点全 active；`NavigateToPose` SUCCEEDED，误差 **0.250 m**（<0.35），368 条采样峰值 **0.500 m/s** |
+| M5 视觉 | 完成 | `evidence/regression-20260926-095742.log`（抓取段内含检测） | 检测 `blue_tote` (0.467, 0, 0.309) m，距离 0.280 m |
+| M6 抓取 | **完成** | `evidence/regression-20260926-095742.log` | 一次成功；接触确认开口 0.2998 ≈ 箱宽 0.30；**箱子被抬离台面 0.067 m**；全量回归三级全通、134 项测试 0 失败 |
 | M7 异常容错 | 未开始 | — | — |
 | M8 全链路 | 未开始 | — | — |
 

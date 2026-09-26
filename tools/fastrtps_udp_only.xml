@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  FastRTPS 传输配置：只用 UDPv4，**禁用共享内存（SHM）传输**。
+
+  为什么需要它（M4 回归实测）：
+    在 WSL2 里反复起停 Gazebo + Nav2 之后，/dev/shm 会积累大量 fastrtps_* 残留段
+    （实测堆到 54 个、跨 2 小时）。残留段会让新节点出现"**起得来但服务响应丢失**"：
+      map_server 在 activate 阶段建好 bond，change_state 的响应却永远回不来
+      -> 生命周期管理器 "Failed to change state for node: map_server" 并放弃整支
+      -> map 帧不存在 -> planner_server 的全局代价地图一直等 TF
+      -> 整套 Nav2 只起一半，却仍能对 NavigateToPose 回 SUCCEEDED（机器人一步没动）。
+    同一份代码清掉 /dev/shm 残留后能正常起，所以问题在传输层而非节点逻辑。
+
+  用法（验收脚本里已导出）：
+    export FASTRTPS_DEFAULT_PROFILES_FILE=<本文件绝对路径>
+  只影响本机通信方式，不改变任何 ROS 接口与话题语义。
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>udp_only</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+
+  <participant profile_name="udp_only_participant" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>udp_only</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

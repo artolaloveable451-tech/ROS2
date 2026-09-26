@@ -34,7 +34,7 @@ EXPECTED_ARGUMENTS = {
     'start_task_manager',
 }
 
-# 已接线的子系统清单：M1 车体描述、M2 IMU、M3 底盘驱动 + Gazebo、M4 Nav2、M5 视觉感知
+# 已接线的子系统清单：M1 车体描述、M2 IMU、M3 底盘驱动 + Gazebo、M4 Nav2、M5 视觉感知、M6 MoveIt
 WIRED_SUBSYSTEM_FILES = {
     'description.launch.py',
     'imu.launch.py',
@@ -42,6 +42,7 @@ WIRED_SUBSYSTEM_FILES = {
     'sim.launch.py',
     'nav2.launch.py',
     'perception.launch.py',
+    'moveit.launch.py',
 }
 
 LAUNCH_FILE_NAME = 'bringup.launch.py'
@@ -56,6 +57,7 @@ EXPECTED_NODE_PACKAGES = {
     'sim.launch.py': 'ros_gz_bridge',
     'nav2.launch.py': None,
     'perception.launch.py': 'warehouse_perception',
+    'moveit.launch.py': 'moveit_ros_move_group',
 }
 
 

@@ -43,8 +43,14 @@ def test_mock_transport_is_deterministic_for_a_seed():
     first = drain(MockTransport(rate_hz=100.0, seed=42), ImuStreamParser(), seconds=0.2)
     second = drain(MockTransport(rate_hz=100.0, seed=42), ImuStreamParser(), seconds=0.2)
 
-    assert len(first) == len(second)
-    assert first[0].accel_x == pytest.approx(second[0].accel_x)
+    # 样本数由**墙钟**决定（drain 读满 0.2 s），两次运行会差 1 个 —— 这是时序抖动，不是不确定。
+    # 本测试要保证的是"同种子 => 同样的数值序列"，所以数量容许 ±1，但**整段重叠序列**必须逐点相同
+    # （比原来只比较首个样本更强）。原先写死 len(first) == len(second) 会偶发失败（实测 21 vs 20）。
+    assert abs(len(first) - len(second)) <= 1
+    assert len(first) >= 10
+    for index in range(min(len(first), len(second))):
+        assert first[index].accel_x == pytest.approx(second[index].accel_x)
+        assert first[index].gyro_z == pytest.approx(second[index].gyro_z)
 
 
 def test_mock_transport_injects_checksum_errors():
