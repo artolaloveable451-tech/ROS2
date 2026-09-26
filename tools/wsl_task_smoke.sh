@@ -142,7 +142,9 @@ done
 check "任务调度服务在线" bash -c \
   "timeout 15 ros2 service list 2>/dev/null | grep -q '^/wms/submit_task\$'"
 check "抓取动作服务器在线" bash -c \
-  "timeout 15 ros2 action list 2>/dev/null | grep -q '^/grasp_box\$'"
+  "timeout 15 ros2 action info /grasp_box 2>/dev/null | grep -qE 'Action servers?: [1-9]'"
+# 门槛必须查"**服务端**存在"：`ros2 action list` 会把只有客户端的 action 也列出来，
+# 上一轮它明明没有服务端却打印 PASS，于是一路跑到 GRASPING 才报 /grasp_box 不可用。
 check "感知服务在线" bash -c \
   "timeout 15 ros2 service list 2>/dev/null | grep -q '^/perception/detect_object\$'"
 

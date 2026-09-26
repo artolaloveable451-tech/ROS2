@@ -35,7 +35,7 @@ EXPECTED_ARGUMENTS = {
 }
 
 # 已接线的子系统清单：M1 车体描述、M2 IMU、M3 底盘驱动 + Gazebo、M4 Nav2、M5 视觉感知、
-# M6 MoveIt、M8 任务调度
+# M6 MoveIt（move_group + 抓取动作服务器）、M8 任务调度
 WIRED_SUBSYSTEM_FILES = {
     'description.launch.py',
     'imu.launch.py',
@@ -44,6 +44,7 @@ WIRED_SUBSYSTEM_FILES = {
     'nav2.launch.py',
     'perception.launch.py',
     'moveit.launch.py',
+    'grasp.launch.py',
     'task_manager.launch.py',
 }
 
@@ -60,6 +61,7 @@ EXPECTED_NODE_PACKAGES = {
     'nav2.launch.py': None,
     'perception.launch.py': 'warehouse_perception',
     'moveit.launch.py': 'moveit_ros_move_group',
+    'grasp.launch.py': 'warehouse_manipulation',
     'task_manager.launch.py': 'warehouse_task_manager',
 }
 

@@ -50,8 +50,16 @@ class TaskManager(Node):
         super().__init__('task_manager')
         self.declare_parameter('stand_off_m', 0.47)
         self.declare_parameter('align_tolerance_m', 0.03)
+        self.declare_parameter('align_lateral_tolerance_m', 0.04)
         self.declare_parameter('align_speed_mps', 0.05)
         self.declare_parameter('align_timeout_s', 45.0)
+        self.declare_parameter('align_lost_tolerance', 3)
+        self.declare_parameter('align_turn_limit_rps', 0.3)
+        self.declare_parameter('align_max_jump_m', 1.0)
+        self.declare_parameter('reacquire_turn_rps', 0.25)
+        self.declare_parameter('reacquire_burst_s', 0.6)
+        self.declare_parameter('sweep_turn_rps', 0.3)
+        self.declare_parameter('sweep_burst_s', 0.8)
         self.declare_parameter('nav_timeout_s', 180.0)
         self.declare_parameter('grasp_timeout_s', 240.0)
         self.declare_parameter('detect_attempts', 10)
@@ -64,8 +72,17 @@ class TaskManager(Node):
 
         self.stand_off_m = float(self.get_parameter('stand_off_m').value)
         self.align_tolerance_m = float(self.get_parameter('align_tolerance_m').value)
+        self.align_lateral_tolerance_m = float(
+            self.get_parameter('align_lateral_tolerance_m').value)
         self.align_speed_mps = float(self.get_parameter('align_speed_mps').value)
         self.align_timeout_s = float(self.get_parameter('align_timeout_s').value)
+        self.align_lost_tolerance = int(self.get_parameter('align_lost_tolerance').value)
+        self.align_turn_limit_rps = float(self.get_parameter('align_turn_limit_rps').value)
+        self.align_max_jump_m = float(self.get_parameter('align_max_jump_m').value)
+        self.reacquire_turn_rps = float(self.get_parameter('reacquire_turn_rps').value)
+        self.reacquire_burst_s = float(self.get_parameter('reacquire_burst_s').value)
+        self.sweep_turn_rps = float(self.get_parameter('sweep_turn_rps').value)
+        self.sweep_burst_s = float(self.get_parameter('sweep_burst_s').value)
         self.nav_timeout_s = float(self.get_parameter('nav_timeout_s').value)
         self.grasp_timeout_s = float(self.get_parameter('grasp_timeout_s').value)
         self.detect_attempts = int(self.get_parameter('detect_attempts').value)
@@ -230,7 +247,7 @@ class TaskManager(Node):
 
     # ------------------------------------------------------------------ 动作封装
     def _distance_to(self, pose) -> float:
-        """机器人当前位置到目标点的平面距离（拿不到 TF 时返回 inf）。"""
+        """机器人当前位置到目标点的平面距离（拿不到 TF 时返回 inf）."""
         try:
             transform = self.tf_buffer.lookup_transform(
                 'map', 'base_footprint', rclpy.time.Time())
@@ -341,27 +358,85 @@ class TaskManager(Node):
         return True, best
 
     # ------------------------------------------------------------------ 视觉伺服
+    def _stable_detect(self, task, samples=9, spacing_s=0.25):
+        """Median of several detections, which filters bimodal sampling jumps.
+
+        为什么必须做：M8 实测感知给出的目标高度是**双模态**的（多数帧落在箱竖直侧面
+        z≈0.27，少数帧落到箱顶面 z≈0.51，实测约占 18%）。单帧抓取一旦拿到顶面帧，
+        工具位姿就高出 0.2 m，预抓取/接近规划被 MoveIt 判不可达/碰撞（-27）。
+        窗口必须够长：3 帧 0.45 s 会被持续约 1 s 的坏模态带偏（实测 median 落到 0.476），
+        9 帧 2.25 s 才要求坏模态占多数才能翻盘。
+        """
+        poses = []
+        for _ in range(max(1, int(samples))):
+            ok, detection = self._detect(task)
+            if ok:
+                poses.append(detection.pose)
+            time.sleep(spacing_s)
+        if not poses:
+            return None
+        middle = len(poses) // 2
+        stable = poses[0]
+        stable.pose.position.x = sorted(item.pose.position.x for item in poses)[middle]
+        stable.pose.position.y = sorted(item.pose.position.y for item in poses)[middle]
+        stable.pose.position.z = sorted(item.pose.position.z for item in poses)[middle]
+        return stable
+
     def _align(self, task) -> bool:
         """用感知给出的目标距离做闭环微调，把站距收敛到 stand_off_m ± 容差."""
         deadline = time.monotonic() + self.align_timeout_s
+        lost = 0
+        last_x = None
+        last_turn_sign = 1.0
         while time.monotonic() < deadline and not task['cancel']:
-            ok, detection = self._detect(task)
-            if not ok:
-                return False
-            position = detection.pose.pose.position
+            stable = self._stable_detect(task, samples=9)
+            if stable is None:
+                # 目标中途滑出视野是视觉伺服的常态，不能一次丢失就判死：
+                # 按"最后一次看到它的方向"原地回扫几下再试（车体真转向在 M8 修复后才可用）。
+                lost += 1
+                if lost > self.align_lost_tolerance:
+                    task['detail'] = (f'对准期间连续 {lost} 次丢失 '
+                                      f'{task["box_label"]}（{task["detail"]}）')
+                    return False
+                self.get_logger().warn(
+                    f'对准第 {lost} 次丢失目标，按 {last_turn_sign:+.2f} 方向回扫 '
+                    f'{self.reacquire_burst_s:.1f}s')
+                self._drive(0.0, last_turn_sign * self.reacquire_turn_rps,
+                            self.reacquire_burst_s)
+                continue
+            lost = 0
+            position = stable.pose.position
+            if last_x is not None and abs(position.x - last_x) > self.align_max_jump_m:
+                # 同类箱可能有多个（感知按 return_all 返回）：偶尔会跳到远处那个箱子上。
+                # 拿跳变值闭环会越修越偏 —— 实测距离在 0.5 与 2.3 m 之间跳，任务随即 FAILED。
+                self.get_logger().warn(
+                    f'对准：检测距离跳变 {last_x:.3f} -> {position.x:.3f} m，忽略本次')
+                time.sleep(0.3)
+                continue
             error = position.x - self.stand_off_m
-            if abs(error) <= self.align_tolerance_m:
+            # 判定必须**同时**看距离与横向居中：只看距离时，箱子偏在心轴外 0.10 m 也会判"对准完成"，
+            # 夹爪合拢时一侧手指落在箱外、另一侧把箱子推走 —— 实测症状就是"净开口到了空夹位置"。
+            if (abs(error) <= self.align_tolerance_m
+                    and abs(position.y) <= self.align_lateral_tolerance_m):
                 self.get_logger().info(
-                    f'对准完成：目标距离 {position.x:.3f} m（目标 {self.stand_off_m} m）')
+                    f'对准完成：目标距离 {position.x:.3f} m（目标 {self.stand_off_m} m）、'
+                    f'横向 {position.y:+.3f} m（容差 {self.align_lateral_tolerance_m} m）')
                 return True
             speed = math.copysign(min(abs(error) * 0.5, self.align_speed_mps), error)
             yaw_error = math.atan2(position.y, max(position.x, 1e-3))
-            turn = max(-0.3, min(0.3, -yaw_error))
+            # 符号必须把目标拉回画面中心：目标在左（base_link 的 y>0）时车体要**逆时针**转，
+            # 而 +angular.z 就是 CCW（已由 tools/wsl_motion_probe.sh 实测确认）。
+            # 原来写成 -yaw_error 是**反的**：实测越修越偏，目标滑出视野后只剩 2.3 m 外
+            # 另一个蓝箱可见，任务最终以 FAILED 结束。
+            turn = max(-self.align_turn_limit_rps, min(self.align_turn_limit_rps, yaw_error))
+            if abs(turn) > 1e-3:
+                last_turn_sign = math.copysign(1.0, turn)
             burst_s = min(abs(error) / self.align_speed_mps, 1.5)
             self.get_logger().info(
                 f'对准：距离 {position.x:.3f} m（差 {error:+.3f} m）前进 {speed:+.3f} m/s '
                 f'持续 {burst_s:.2f}s，偏航修正 {turn:+.3f} rad/s')
             self._drive(speed, turn, burst_s)
+            last_x = position.x
             time.sleep(0.5)
         task['detail'] = f'对准超时（{self.align_timeout_s:.0f}s 内未收敛到 {self.stand_off_m} m）'
         return False
@@ -375,6 +450,15 @@ class TaskManager(Node):
             self.velocity_publisher.publish(command)
             time.sleep(0.05)
         self.velocity_publisher.publish(Twist())      # 必须显式停：否则底盘会一直走
+
+    def _sweep(self, task, attempt) -> None:
+        """原地扫视：前半程朝一个方向、后半程朝反方向，每步一个小角度."""
+        direction = 1.0 if attempt <= max(1, self.detect_attempts // 2) else -1.0
+        self.get_logger().info(
+            f'原地扫视（第 {attempt}/{self.detect_attempts} 次）：{direction:+.2f} 方向 '
+            f'{self.sweep_turn_rps:.2f} rad/s 持续 {self.sweep_burst_s:.1f}s')
+        self._drive(0.0, direction * self.sweep_turn_rps, self.sweep_burst_s)
+        time.sleep(0.3)
 
     # ------------------------------------------------------------------ 主循环
     def _run_loop(self) -> None:
@@ -413,7 +497,10 @@ class TaskManager(Node):
                 break
             self.get_logger().warn(f'第 {attempt}/{self.detect_attempts} 次搜索未果：'
                                    f'{task["detail"]}')
-            time.sleep(1.0)
+            # 真的"搜"：原地扫视。原来这里只是 sleep(1.0) —— 等于原地不动地重试 10 次，
+            # 目标只要不在初始视野里就必然失败（实测导航停在 A3 偏 0.34 m/17.6°，
+            # 周转箱直接落在相机视野外）。
+            self._sweep(task, attempt)
         if detection is None:
             return self._fail(task, TaskState.ERROR_DETECT_FAILED, '未找到目标箱')
         self.get_logger().info(
@@ -429,8 +516,8 @@ class TaskManager(Node):
             return
 
         self._set_state(STATE_GRASPING, '抓取', 0.55)
-        ok, fresh = self._detect(task)
-        pose = fresh.pose if ok else detection.pose
+        stable = self._stable_detect(task, samples=9, spacing_s=0.25)
+        pose = stable if stable is not None else detection.pose
         if not self._call_grasp(task, pose=pose):
             return self._fail(task, TaskState.ERROR_GRASP_FAILED, task.get('detail', '抓取失败'))
         if self._cancelled(task):

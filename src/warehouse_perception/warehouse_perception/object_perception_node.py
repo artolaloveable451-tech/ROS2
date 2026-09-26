@@ -34,7 +34,7 @@ TOTE_HEIGHT_M = 0.15
 TOTE_WIDTH_M = 0.20
 TOTE_DEPTH_M = 0.30
 # 抓取取样点在检测框中心往下 1/4 框高处：避开箱顶面，落在竖直侧面上（详见 _pose_from_detection）
-FRONT_FACE_SAMPLE_FRACTION = 0.25
+FRONT_FACE_SAMPLE_FRACTION = 0.38
 
 
 class ObjectPerceptionNode(Node):
@@ -157,6 +157,10 @@ class ObjectPerceptionNode(Node):
             transform.transform.rotation.x, transform.transform.rotation.y,
             transform.transform.rotation.z, transform.transform.rotation.w)
         point_base = apply_transform(pose, rotation, translation)
+        self.get_logger().info(
+            f'{self._base_frame} 下的目标点=({point_base[0]:.3f}, {point_base[1]:.3f}, '
+            f'{point_base[2]:.3f})',
+            throttle_duration_sec=1.0)
 
         message = self._build_message(detection, point_base, distance, valid)
         self._detection_publisher.publish(message)
@@ -178,6 +182,9 @@ class ObjectPerceptionNode(Node):
             return False, np.zeros(3), float('nan')
 
         sample_v = detection.v + FRONT_FACE_SAMPLE_FRACTION * detection.height
+        # 0.25 不够：M8 实测同一场景下目标高度**双模态** —— 多数帧落在竖直侧面（base_link
+        # z≈0.293 ✓），少数帧落到箱**顶面**（z≈0.45~0.53 ✗）。抓取端拿到坏帧就把手爪抬到
+        # 箱顶上方 0.20 m，接近规划直接被判碰撞（MoveIt -27）。取样点再下移才稳定落在侧面。
         distance = median_depth(self._depth, detection.u, sample_v,
                                 patch=self._depth_patch, scale=self._depth_scale_effective)
         if distance is None:
@@ -186,6 +193,13 @@ class ObjectPerceptionNode(Node):
         info = self._camera_info
         point = back_project(detection.u, sample_v, distance,
                              fx=info.k[0], fy=info.k[4], cx=info.k[2], cy=info.k[5])
+        # M8 诊断：抓取点高度在 M6（成功，base_link z≈0.31）与 M8（失败，z≈0.46）之间差 0.19 m。
+        # 只靠"结果对不上"无法判定是取样像素、深度还是 TF 出的问题，故把整条链路打出来。
+        self.get_logger().info(
+            f'取样：blob 中心=({detection.u:.0f}, {detection.v:.0f}) 框高={detection.height:.0f}px '
+            f'采样 v={sample_v:.0f} 深度={distance:.3f} m '
+            f'相机系=({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f})',
+            throttle_duration_sec=1.0)
         return True, point, distance
 
     def _build_message(self, detection, point_base, distance, valid) -> BoxDetection:
@@ -250,8 +264,19 @@ class ObjectPerceptionNode(Node):
         label.id = 1
         label.type = Marker.TEXT_VIEW_FACING
         label.action = Marker.ADD
-        label.pose = message.pose.pose
-        label.pose.position.z += 0.2
+        label.pose.position.x = message.pose.pose.position.x
+        label.pose.position.y = message.pose.pose.position.y
+        # 必须**逐字段**赋值：`label.pose = message.pose.pose` 在 rclpy 里是引用共享，
+        # 紧接着的 `+= 0.2`（只为把文字标签抬高）会把 +0.2 **写回原消息对象**；而
+        # `self._last_detection = message` 是在发布 marker 之后赋值的，于是
+        # 话题 /perception/detections 里 z=0.2477（干净）而服务 /perception/detect_object
+        # 返回 z=0.4477（被污染）—— 抓取端拿到高 0.20 m 的目标，预抓取规划必然不可达。
+        # M8 实测由 tools/perception_compare.py 同时取两份对照出来的。
+        label.pose.position.z = message.pose.pose.position.z + 0.2
+        label.pose.orientation.x = message.pose.pose.orientation.x
+        label.pose.orientation.y = message.pose.pose.orientation.y
+        label.pose.orientation.z = message.pose.pose.orientation.z
+        label.pose.orientation.w = message.pose.pose.orientation.w
         label.scale.z = 0.08
         label.color.r = label.color.g = label.color.b = 1.0
         label.color.a = 1.0

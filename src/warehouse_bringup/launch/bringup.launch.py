@@ -88,6 +88,20 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('start_moveit')),
     )
 
+    # 抓取动作服务器（M6/M8）：MoveGroupInterface 的实现节点，与 move_group 共用同一份
+    # xacro + SRDF，所以必须跟着 move_group 一起起。
+    # 为什么不能省：M8 端到端实测 bringup 只起 move_group 时 `/grasp_box` **根本不存在**，
+    # 而 `ros2 action list` 仍会列出它（图里只有客户端也会列），于是验收门槛假阳性，
+    # 任务一路跑到 GRASPING 才报 "/grasp_box 不可用" —— 白跑一整轮。
+    grasp = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution(
+                [FindPackageShare('warehouse_manipulation'), 'launch', 'grasp.launch.py'])
+        ]),
+        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        condition=IfCondition(LaunchConfiguration('start_moveit')),
+    )
+
     # 任务调度（M8）：接收 WMS 指令，编排 Nav2 导航 + 视觉伺服对准 + 机械臂抓放
     task_manager = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
@@ -140,6 +154,6 @@ def generate_launch_description():
     ]
 
     return LaunchDescription(declared_arguments + [
-        description, imu, base_driver, simulation, navigation, perception, moveit,
+        description, imu, base_driver, simulation, navigation, perception, moveit, grasp,
         task_manager,
     ])

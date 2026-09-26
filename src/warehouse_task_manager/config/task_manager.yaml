@@ -12,8 +12,17 @@ task_manager:
   ros__parameters:
     stand_off_m: 0.47
     align_tolerance_m: 0.03
+    align_lateral_tolerance_m: 0.04  # 横向也必须居中：只看距离时箱子偏 0.10 m 也判"对准完成"，
+                                     # 夹爪合拢会一侧落在箱外（实测"净开口到空夹位置"）
     align_speed_mps: 0.05           # 对准用爬行速度，宁可慢
     align_timeout_s: 45.0
+    align_lost_tolerance: 3         # 对准期间连续丢失目标几次才判失败（丢一次就原地回扫）
+    align_turn_limit_rps: 0.3       # 偏航修正上限：太大在 DART 各向同性摩擦下会带寄生位移
+    align_max_jump_m: 1.0           # 同类箱有多个，检测距离跳变超过它就忽略本次闭环
+    reacquire_turn_rps: 0.25        # 丢失目标后按最后方向回扫
+    reacquire_burst_s: 0.6
+    sweep_turn_rps: 0.3             # SEARCHING 阶段真正的原地扫视（原来只 sleep，等于不动）
+    sweep_burst_s: 0.8
     nav_timeout_s: 180.0
     grasp_timeout_s: 240.0
     detect_attempts: 10             # 相机可能被机械臂本体短暂遮挡，多试几次
