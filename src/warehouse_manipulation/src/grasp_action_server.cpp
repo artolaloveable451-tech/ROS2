@@ -83,6 +83,11 @@ public:
     gripper_timeout_s_ = declare_parameter("gripper_timeout_s", 15.0);
     gripper_poll_s_ = declare_parameter("gripper_poll_s", 0.15);
     gripper_tolerance_ = declare_parameter("gripper_tolerance", 0.005);
+    // M7 力矩反馈判打滑（PDF §8）：effort_limit 与 URDF 里指关节的 effort 上限一致，
+    // 用于把 /joint_states 的出力归一化到 0~1（feedback.grip_effort 的约定）
+    effort_limit_ = declare_parameter("effort_limit", 60.0);
+    min_grip_effort_ratio_ = declare_parameter("min_grip_effort_ratio", 0.05);
+    slip_effort_drop_ratio_ = declare_parameter("slip_effort_drop_ratio", 0.5);
     settle_time_s_ = declare_parameter("settle_time_s", 1.5);
 
     gripper_publisher_ = create_publisher<std_msgs::msg::Float64MultiArray>(
@@ -150,24 +155,43 @@ private:
   {
     double left = 0.0;
     double right = 0.0;
+    double left_effort = 0.0;
+    double right_effort = 0.0;
     bool found_left = false;
     bool found_right = false;
     for (size_t index = 0; index < message->name.size(); ++index) {
-      if (message->name[index] == "gripper_left_joint" && index < message->position.size()) {
-        left = message->position[index];
-        found_left = true;
-      } else if (message->name[index] == "gripper_right_joint" &&
-        index < message->position.size())
-      {
-        right = message->position[index];
-        found_right = true;
+      const bool has_position = index < message->position.size();
+      const bool has_effort = index < message->effort.size();
+      if (message->name[index] == "gripper_left_joint") {
+        if (has_position) {
+          left = message->position[index];
+          found_left = true;
+        }
+        if (has_effort) {
+          left_effort = message->effort[index];
+        }
+      } else if (message->name[index] == "gripper_right_joint") {
+        if (has_position) {
+          right = message->position[index];
+          found_right = true;
+        }
+        if (has_effort) {
+          right_effort = message->effort[index];
+        }
       }
+    }
+    if (!message->effort.empty()) {
+      has_effort_state_ = true;
     }
     if (found_left && found_right) {
       finger_left_ = left;
       finger_right_ = right;
       // 关节值 = 每根指的**合拢行程**（0 = 全开），所以净开口 = 全开开口 - 两指行程之和
       finger_gap_ = finger_open_gap_ - (left + right);
+      // M7 力矩反馈：取两指出力的均值（对向运动，取绝对值再平均）
+      finger_left_effort_ = left_effort;
+      finger_right_effort_ = right_effort;
+      grip_effort_ = 0.5 * (std::fabs(left_effort) + std::fabs(right_effort));
       has_gripper_state_ = true;
     }
   }
@@ -240,17 +264,27 @@ private:
     return false;
   }
 
+  double NormalizedEffort() const
+  {
+    // feedback.grip_effort 约定是 0~1 的归一化值，所以按指关节的出力上限归一化
+    if (effort_limit_ <= 0.0) {
+      return 0.0;
+    }
+    const double normalized = grip_effort_ / effort_limit_;
+    return normalized > 1.0 ? 1.0 : normalized;
+  }
+
   void ReportState(const std::shared_ptr<GoalHandleGraspBox> & goal_handle,
     const std::string & state, float progress)
   {
     auto feedback = std::make_shared<GraspBox::Feedback>();
     feedback->state = state;
     feedback->progress = progress;
-    feedback->grip_effort = 0.0F;          // M7 接入力矩/电流反馈后填充
+    feedback->grip_effort = static_cast<float>(NormalizedEffort());
     feedback->grip_position = static_cast<float>(finger_gap_);
     goal_handle->publish_feedback(feedback);
-    RCLCPP_INFO(get_logger(), "[%s] progress=%.2f 开口=%.4f m", state.c_str(), progress,
-      finger_gap_);
+    RCLCPP_INFO(get_logger(), "[%s] progress=%.2f 开口=%.4f m 出力=%.2f N", state.c_str(),
+      progress, finger_gap_, grip_effort_);
   }
 
   // 返回 MoveIt 错误码而不是 bool：M7 要区分"规划失败"与"规划超时"
@@ -543,6 +577,17 @@ private:
         CommandGripper(open_position_);
         continue;
       }
+      // M7 力矩判据：位置到了接触位置还不够 —— 若两指出力几乎为零，说明只是"贴住"而没夹紧，
+      // 抬起时必滑。这类故障位置上看不出来，只有力矩能看出来（PDF §8 要的正是这个）。
+      if (has_effort_state_ && NormalizedEffort() < min_grip_effort_ratio_) {
+        result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
+        result->message = "夹持力不足：归一化出力 " + std::to_string(NormalizedEffort()) +
+          " 低于阈值 " + std::to_string(min_grip_effort_ratio_) + "（疑似只贴住未夹紧）";
+        RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
+        CommandGripper(open_position_);
+        continue;
+      }
+      effort_at_close_ = grip_effort_;
 
       ReportState(goal_handle, "LIFT", 0.9F);
       // 抬起 = 沿工具轴后退 lift_retreat_ + 竖直上升 lift_height_。为什么不是单纯竖直上抬：
@@ -558,6 +603,18 @@ private:
         result->error_code = MapErrorCode(lift_result.val,
           GraspBox::Result::ERROR_PLAN_FAILED);
         result->message = "抬起失败（货物可能过重或卡住）";
+        continue;
+      }
+
+      // M7 抬升后复核（力矩判打滑）：货物滑脱时夹持力会明显掉下来，而位置可能还看不出来
+      // —— 这正是"位置判据不够、必须上力矩"的场景。阈值用相对掉落比例，避免依赖绝对标定。
+      if (has_effort_state_ && effort_at_close_ > 0.0 &&
+        grip_effort_ < slip_effort_drop_ratio_ * effort_at_close_)
+      {
+        result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
+        result->message = "抬起过程中打滑：出力从 " + std::to_string(effort_at_close_) +
+          " N 掉到 " + std::to_string(grip_effort_) + " N";
+        RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
         continue;
       }
 
@@ -606,6 +663,14 @@ private:
   double finger_left_{0.0};
   double finger_right_{0.0};
   double finger_gap_{0.34};
+  double finger_left_effort_{0.0};
+  double finger_right_effort_{0.0};
+  double grip_effort_{0.0};
+  double effort_at_close_{0.0};
+  bool has_effort_state_{false};
+  double effort_limit_{60.0};
+  double min_grip_effort_ratio_{0.05};
+  double slip_effort_drop_ratio_{0.5};
   bool has_gripper_state_{false};
   std::string last_gripper_error_;
 

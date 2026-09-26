@@ -594,6 +594,10 @@
         <command_interface name="position"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
+        <!-- effort 状态接口是 M7「力矩反馈判打滑」的数据来源（PDF §8）：
+             夹住箱子时指关节要持续出力，箱子滑脱时出力会掉下来 —— 只靠位置看不出这件事。
+             注意：必须在这里导出，joint_state_broadcaster 才会把 effort 放进 /joint_states。 -->
+        <state_interface name="effort"/>
       </joint>
     </xacro:macro>
 

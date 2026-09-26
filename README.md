@@ -203,6 +203,7 @@ M6 证据（**最终，单一全级别回归文件**）：`evidence/regression-2
 | **失败后重试前视觉重定位** | 完成（**已端到端验证**） | 状态机轨迹出现 `RE_LOCALIZE` 且救回失败：`attempts=2`，第 2 次成功抬起 0.074 m。选候选时取"离当前目标最近"的一个并限制最大位移 —— 否则会被货架上的另一个蓝箱骗走（实测踩过：目标从 (0.47,0,0.31) 被换成 (0.90,-0.14,0.72)，预抓取规划随即 ABORT） |
 | 故障注入工具 | 完成 | `tools/fault_probe.py`（按期望错误码判定）+ `tools/wsl_fault_smoke.sh`（三场景、每场景独立起栈） |
 | 验收前提条件硬门槛 | 完成 | `tools/lib_ros_checks.sh`：发栈前 `ensure_no_stale_sim`（清残留并等真清零）、起栈后 `wait_for_controllers` + `joint_states_alive`；不满足就判"本轮无效"而不是继续跑出假结论 |
+| **力矩反馈判打滑** | 完成（信号已实测，判据已接入） | 指关节导出 `effort` 状态接口 → `/joint_states` 带上出力；服务端归一化后填 `feedback.grip_effort`。**实测出力链**：空载 `0.00 N` → 夹住周转箱 `65.44 N` → 抬升后维持 `59.98 N`（本轮抬升 0.080 m = 命令值，迄今最好）。判据两条：夹紧时出力低于 `min_grip_effort_ratio`（只贴住未夹紧）、抬升后出力掉到夹紧时的 `slip_effort_drop_ratio` 以下（打滑） |
 | `/joint_states` 连续性探针 | 完成 | `tools/joint_state_watch.py`（逐帧统计断流与缺关节） |
 
 **故障注入实测**（`evidence/fault-smoke-*.log`，**三场景全通**）：

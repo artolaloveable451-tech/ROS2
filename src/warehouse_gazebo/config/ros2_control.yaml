@@ -62,4 +62,6 @@ gripper_controller:
       - gripper_right_joint
     interface_name: position
     command_interfaces: [position]
-    state_interfaces: [position, velocity]
+    # effort 一并订阅：M7 判打滑要用它（URDF 的 ros2_control 块也必须导出 effort 状态接口，
+    # 否则 joint_state_broadcaster 不会把它放进 /joint_states，这里订阅也拿不到）
+    state_interfaces: [position, velocity, effort]
