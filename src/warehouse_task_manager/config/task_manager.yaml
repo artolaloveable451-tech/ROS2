@@ -11,7 +11,8 @@
 task_manager:
   ros__parameters:
     stand_off_m: 0.47
-    align_tolerance_m: 0.03
+    align_tolerance_m: 0.015        # 抓取几何按厘米标定。M8 实测 0.03 会让站距停在 0.496 m，
+                                    # 而"抬起"只在 M6 验证过的 0.470 m 附近可行（抬起规划 -2 失败）
     align_lateral_tolerance_m: 0.04  # 横向也必须居中：只看距离时箱子偏 0.10 m 也判"对准完成"，
                                      # 夹爪合拢会一侧落在箱外（实测"净开口到空夹位置"）
     align_speed_mps: 0.05           # 对准用爬行速度，宁可慢

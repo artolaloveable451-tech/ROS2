@@ -359,7 +359,8 @@ class TaskManager(Node):
 
     # ------------------------------------------------------------------ 视觉伺服
     def _stable_detect(self, task, samples=9, spacing_s=0.25):
-        """Median of several detections, which filters bimodal sampling jumps.
+        """
+        Median of several detections, which filters bimodal sampling jumps.
 
         为什么必须做：M8 实测感知给出的目标高度是**双模态**的（多数帧落在箱竖直侧面
         z≈0.27，少数帧落到箱顶面 z≈0.51，实测约占 18%）。单帧抓取一旦拿到顶面帧，
