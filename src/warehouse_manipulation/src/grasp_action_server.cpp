@@ -171,6 +171,23 @@ private:
     std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
   }
 
+  // 等夹爪关节状态到位。为什么必须单独等：命令闭环判定依赖**实测行程**，
+  // 没有状态就无从判定。M7 实测出现过"两指零行程"，事后发现根因可能是**压根没收到
+  // gripper_left/right_joint 的关节状态**，却被笼统报成"控制器未驱动" —— 两者的排查方向
+  // 完全不同（一个查 joint_states 订阅，一个查控制器），所以这里把它分成独立一步。
+  bool WaitForGripperState()
+  {
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::duration<double>(gripper_timeout_s_);
+    while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
+      if (has_gripper_state_) {
+        return true;
+      }
+      SleepFor(gripper_poll_s_);
+    }
+    return false;
+  }
+
   // 下发夹爪位置并**闭环确认它真的动了**。
   // 为什么不能只 publish 一次：位置命令话题**没有锁存（latched）**，控制器还没就绪或消息
   // 丢失时，单次下发会静默失效 —— M7 故障注入实测到这一幕：闭合命令后开口纹丝不动在 0.3400
@@ -178,6 +195,13 @@ private:
   // 因此这里在超时窗口内重复下发，直到实测行程"到位"或"确实开始动（被东西挡住）"。
   bool CommandGripper(double position)
   {
+    last_gripper_error_.clear();
+    if (!has_gripper_state_ && !WaitForGripperState()) {
+      last_gripper_error_ =
+        "未收到 gripper_left/right_joint 的关节状态（/joint_states 里没有这两路）";
+      RCLCPP_ERROR(get_logger(), "%s", last_gripper_error_.c_str());
+      return false;
+    }
     const double initial = 0.5 * (finger_left_ + finger_right_);
     const double target = 0.5 * position;
     const auto deadline = std::chrono::steady_clock::now() +
@@ -193,9 +217,12 @@ private:
         return true;
       }
     }
-    RCLCPP_ERROR(get_logger(),
-      "夹爪命令 %.4f 在 %.1fs 内未产生任何行程（控制器未驱动/关节名不匹配/消息未送达）",
-      position, gripper_timeout_s_);
+    last_gripper_error_ = "命令 " + std::to_string(position) + " 在 " +
+      std::to_string(gripper_timeout_s_) + "s 内未产生任何行程（" +
+      (has_gripper_state_ ? "关节状态正常" : "未收到关节状态") + "，实测 left=" +
+      std::to_string(finger_left_) + " right=" + std::to_string(finger_right_) +
+      "，开口=" + std::to_string(finger_gap_) + "）";
+    RCLCPP_ERROR(get_logger(), "%s", last_gripper_error_.c_str());
     return false;
   }
 
@@ -357,7 +384,7 @@ private:
         // 不 break：夹爪控制器偶发无响应（M7 实测过一次"3 s 零行程"而控制器进程正常），
         // 用外层已有的重试去兜 —— 重试会重新张开/接近/闭合，等于把整条夹爪动作重做一遍。
         result->error_code = GraspBox::Result::ERROR_HARDWARE;
-        result->message = "张开夹爪失败：命令未产生行程（夹爪控制器异常）";
+        result->message = "张开夹爪失败：" + last_gripper_error_;
         continue;
       }
 
@@ -387,7 +414,7 @@ private:
       if (!CommandGripper(closed_position_)) {
         // 同上：瞬时无响应交给外层重试，而不是立刻放弃整次抓取
         result->error_code = GraspBox::Result::ERROR_HARDWARE;
-        result->message = "闭合夹爪失败：命令未产生行程（夹爪控制器瞬时无响应）";
+        result->message = "闭合夹爪失败：" + last_gripper_error_;
         continue;
       }
 
@@ -479,6 +506,7 @@ private:
   double finger_right_{0.0};
   double finger_gap_{0.34};
   bool has_gripper_state_{false};
+  std::string last_gripper_error_;
 
   std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr gripper_publisher_;

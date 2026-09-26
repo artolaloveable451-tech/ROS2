@@ -529,10 +529,12 @@
            夹爪永远合不上（M6 首轮实测就是这么"夹"的）。加上 sign 后两指相向运动。 -->
       <axis xyz="0 ${-sign} 0"/>
       <!-- 关节值语义：0 = 完全张开（净开口 0.34 m），增大 = 合拢。
-           上限 0.035 是"空夹时两指内侧面刚接触"的行程（(0.34-0.27)/2 之外留余量），
-           超过就会出现两指互穿。 -->
-      <limit lower="0.0" upper="${gripper_finger_stroke}" effort="25.0" velocity="0.15"/>
-      <dynamics damping="0.2" friction="0.1"/>
+           行程上限见 gripper_finger_stroke（必须明显大于下发命令，否则命令被钳制）。
+           effort 60 N / 低摩擦低阻尼：原来 25 N + friction 0.1 太"粘" —— M7 故障注入实测
+           夹过箱子（刚性接触）之后 OPEN 命令推不动两指，连续 6 s 零行程、整次抓取以
+           ERROR_HARDWARE 受控失败。夹爪要能可靠地松开，力矩与摩擦都得留余量。 -->
+      <limit lower="0.0" upper="${gripper_finger_stroke}" effort="60.0" velocity="0.15"/>
+      <dynamics damping="0.05" friction="0.02"/>
     </joint>
   </xacro:macro>
 
