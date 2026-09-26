@@ -572,11 +572,14 @@ private:
       }
 
       ReportState(goal_handle, "VERIFY_GRIP", 0.75F);
-      // 判据用**净开口**而不是"命令减实测"：空夹时净开口应到 finger_open_gap_ - closed_position_，
+      // 判据用**净开口**而不是"命令减实测"：空夹时净开口应到 finger_open_gap_ - 2*closed_position_，
       // 两指之间夹住东西则开口更大。这样量纲一致，也不受控制器"半程"特性的影响。
       // 旧实现拿命令直接减实测关节值，里面恒定含 50% 的系统偏差 —— 空夹也会报"夹住了"，
       // 于是把一次真实的抓空当成了成功（M6 实测：开口 0.312 > 箱子 0.30，根本没碰到箱子）。
-      const double expected_gap = finger_open_gap_ - closed_position_;
+      // 系数 2 是**实测标定**的：tools/gripper_check.py 逐点记录给出 位置 0.0350 -> 开口 0.2700，
+      // 即 开口 = 0.340 - 2 x 位置；只减一个位置会得到 0.284 的假"空夹开口"，把阈值语义搞错
+      // （判决结果恰好不变，但日志会误导排查方向）。
+      const double expected_gap = finger_open_gap_ - 2.0 * closed_position_;
       const double extra_gap = finger_gap_ - expected_gap;
       const double measured = 0.5 * (finger_left_ + finger_right_);
       RCLCPP_INFO(get_logger(),
