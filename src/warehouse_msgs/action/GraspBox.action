@@ -11,6 +11,7 @@ string box_id                          # 目标箱标识，如 "blue_tote_01"；
 geometry_msgs/PoseStamped grasp_pose    # 期望抓取位姿（base_link 下），预抓取偏移由服务端计算
 string place_target                     # 放置目标名，如 "packing_station"；空串表示只抓不放
 bool dry_run                            # true = 只规划与校验，不真正闭合夹爪
+bool release_only                       # M8：true = 只张开夹爪（放置动作），不规划不移动
 
 ---
 # --- Result ---

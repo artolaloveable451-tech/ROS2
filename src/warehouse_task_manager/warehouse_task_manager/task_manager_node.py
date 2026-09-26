@@ -1,0 +1,451 @@
+"""Task Manager: WMS 指令 -> Nav2 导航 + 视觉伺服对准 + 机械臂抓放（PDF §9）."""
+
+# 状态机严格照 warehouse_msgs/msg/TaskState.msg 里的权威定义：
+#   IDLE -> ACCEPTED -> NAV_TO_SHELF -> SEARCHING -> ALIGNING -> GRASPING
+#        -> NAV_TO_STATION -> PLACING -> DONE；任一步失败 -> FAILED，取消 -> CANCELLED
+#
+# 为什么必须有 ALIGNING 这一段（M4 实测结论，不是想当然）：
+#   导航的到位误差**横向散布 0.16~0.21 m**（收紧 xy_goal_tolerance 后 x 方向已到 0.074~0.089 m，
+#   横向仍是散布项），而抓取站距是按厘米标定的（0.47 m ± 3 cm）。直接用导航结果去抓，
+#   机械臂必然够不到 —— 表现为"导航报成功但抓取总是失败"，极难查。
+#   所以这里用感知给出的目标距离做**闭环微调**：一步一步前进，直到 x 落到 stand_off 容差内。
+#
+# 架构约定：夹爪只由 manipulation 层驱动。放置阶段调 GraspBox 的 release_only 模式，
+# 而不是让调度层直接往 /gripper_controller/commands 发消息。
+
+import math
+import threading
+import time
+
+import rclpy
+from geometry_msgs.msg import Twist
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+
+from warehouse_msgs.action import GraspBox
+from warehouse_msgs.msg import TaskState
+from warehouse_msgs.srv import DetectObject, SubmitTask
+
+STATE_IDLE = 'IDLE'
+STATE_ACCEPTED = 'ACCEPTED'
+STATE_NAV_TO_SHELF = 'NAV_TO_SHELF'
+STATE_SEARCHING = 'SEARCHING'
+STATE_ALIGNING = 'ALIGNING'
+STATE_GRASPING = 'GRASPING'
+STATE_NAV_TO_STATION = 'NAV_TO_STATION'
+STATE_PLACING = 'PLACING'
+STATE_DONE = 'DONE'
+STATE_FAILED = 'FAILED'
+STATE_CANCELLED = 'CANCELLED'
+
+
+class TaskManager(Node):
+    """Accept WMS commands, run them one at a time, and publish the task state."""
+
+    def __init__(self) -> None:
+        super().__init__('task_manager')
+        self.declare_parameter('stand_off_m', 0.47)
+        self.declare_parameter('align_tolerance_m', 0.03)
+        self.declare_parameter('align_speed_mps', 0.05)
+        self.declare_parameter('align_timeout_s', 45.0)
+        self.declare_parameter('nav_timeout_s', 180.0)
+        self.declare_parameter('grasp_timeout_s', 240.0)
+        self.declare_parameter('detect_attempts', 10)
+        self.declare_parameter('queue_capacity', 3)
+        self.declare_parameter('shelf_poses', [
+            'A3,4.8,-0.58,-1.5708',
+            'packing_station,1.6,1.6,1.5708',
+        ])
+
+        self.stand_off_m = float(self.get_parameter('stand_off_m').value)
+        self.align_tolerance_m = float(self.get_parameter('align_tolerance_m').value)
+        self.align_speed_mps = float(self.get_parameter('align_speed_mps').value)
+        self.align_timeout_s = float(self.get_parameter('align_timeout_s').value)
+        self.nav_timeout_s = float(self.get_parameter('nav_timeout_s').value)
+        self.grasp_timeout_s = float(self.get_parameter('grasp_timeout_s').value)
+        self.detect_attempts = int(self.get_parameter('detect_attempts').value)
+        self.queue_capacity = int(self.get_parameter('queue_capacity').value)
+        self.poses = self._parse_poses(self.get_parameter('shelf_poses').value)
+
+        self.lock = threading.Lock()
+        self.queue = []
+        self.active = None
+        self.counter = 0
+        self.state = STATE_IDLE
+        self.state_detail = '空闲'
+
+        group = ReentrantCallbackGroup()
+        # 注意：rclpy 的 create_service/create_client/ActionClient 的 callback_group 都是
+        # **关键字参数**，按位置传会直接 TypeError（本轮实测：节点起来就崩）。
+        self.create_service(SubmitTask, '/wms/submit_task', self._on_submit,
+                            callback_group=group)
+        self.state_publisher = self.create_publisher(TaskState, '/task_manager/state', 10)
+        self.velocity_publisher = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.nav_client = ActionClient(self, NavigateToPose, '/navigate_to_pose',
+                                       callback_group=group)
+        self.grasp_client = ActionClient(self, GraspBox, '/grasp_box', callback_group=group)
+        self.detect_client = self.create_client(DetectObject, '/perception/detect_object',
+                                                callback_group=group)
+
+        self.create_timer(1.0, self._publish_state)
+        self.worker = threading.Thread(target=self._run_loop, daemon=True)
+        self.worker.start()
+        self.get_logger().info(
+            f'task_manager 已启动：站距 {self.stand_off_m} m（容差 {self.align_tolerance_m} m）、'
+            f'队列容量 {self.queue_capacity}、已知站点 {sorted(self.poses.keys())}')
+
+    # ------------------------------------------------------------------ 工具
+    def _parse_poses(self, entries) -> dict:
+        """把 '名称,x,y,yaw' 解析成 {名称: (x, y, yaw)}."""
+        poses = {}
+        for entry in entries:
+            parts = [item.strip() for item in entry.split(',')]
+            if len(parts) != 4:
+                self.get_logger().warn(f'忽略无法解析的站点项: {entry}')
+                continue
+            poses[parts[0]] = (float(parts[1]), float(parts[2]), float(parts[3]))
+        return poses
+
+    def _set_state(self, state, detail, progress, error_code=TaskState.ERROR_NONE) -> None:
+        with self.lock:
+            self.state = state
+            self.state_detail = detail
+            if self.active is not None:
+                self.active['state'] = state
+                self.active['detail'] = detail
+                self.active['progress'] = progress
+                self.active['error_code'] = error_code
+
+    def _publish_state(self) -> None:
+        with self.lock:
+            active = dict(self.active) if self.active else None
+            state = self.state
+            detail = self.state_detail
+        message = TaskState()
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.frame_id = 'base_link'
+        message.state = state
+        message.detail = detail
+        if active is None:
+            message.task_id = ''
+            message.command = ''
+            message.progress = 0.0
+            message.error_code = TaskState.ERROR_NONE
+        else:
+            message.task_id = active['task_id']
+            message.command = 'FETCH'
+            message.source_shelf = active['source_shelf']
+            message.dest_station = active['dest_station']
+            message.box_label = active['box_label']
+            message.progress = float(active.get('progress', 0.0))
+            message.error_code = int(active.get('error_code', TaskState.ERROR_NONE))
+        self.state_publisher.publish(message)
+
+    # ------------------------------------------------------------------ 服务
+    def _on_submit(self, request, response):
+        command = request.command.strip().upper()
+        if command == 'FETCH':
+            return self._accept_fetch(request, response)
+        if command in ('CANCEL', 'STATUS'):
+            return self._handle_task_query(command, request, response)
+        response.accepted = False
+        response.error_code = SubmitTask.Response.ERROR_INVALID_COMMAND
+        response.message = f'未知指令 {request.command}（支持 FETCH/CANCEL/STATUS）'
+        return response
+
+    def _accept_fetch(self, request, response):
+        if request.source_shelf not in self.poses:
+            response.accepted = False
+            response.error_code = SubmitTask.Response.ERROR_NO_SHELF
+            response.message = (f'未知取货点 {request.source_shelf}；'
+                                f'已知 {sorted(self.poses.keys())}')
+            return response
+        with self.lock:
+            if len(self.queue) >= self.queue_capacity:
+                response.accepted = False
+                response.error_code = SubmitTask.Response.ERROR_BUSY
+                response.message = f'队列已满（{self.queue_capacity}）'
+                return response
+            self.counter += 1
+            task = {
+                'task_id': f'task-{self.counter:04d}',
+                'source_shelf': request.source_shelf,
+                'dest_station': request.dest_station,
+                'box_label': request.box_label or 'blue_tote',
+                'state': STATE_ACCEPTED,
+                'detail': '已入队',
+                'progress': 0.0,
+                'error_code': TaskState.ERROR_NONE,
+                'cancel': False,
+            }
+            self.queue.append(task)
+        response.accepted = True
+        response.task_id = task['task_id']
+        response.message = f'{task["task_id"]} 已受理（队列 {len(self.queue)}）'
+        self.get_logger().info(f'受理任务 {task["task_id"]}: {task["source_shelf"]} -> '
+                               f'{task["dest_station"] or "就地"} / {task["box_label"]}')
+        return response
+
+    def _handle_task_query(self, command, request, response):
+        with self.lock:
+            target = None
+            if self.active and self.active['task_id'] == request.task_id:
+                target = self.active
+            else:
+                for task in self.queue:
+                    if task['task_id'] == request.task_id:
+                        target = task
+                        break
+            if target is None:
+                response.accepted = False
+                response.error_code = SubmitTask.Response.ERROR_UNKNOWN_TASK
+                response.message = f'未知任务 {request.task_id}'
+                return response
+            if command == 'CANCEL':
+                target['cancel'] = True
+                if target is self.active:
+                    response.message = f'{request.task_id} 取消请求已受理（将在当前步骤后停止）'
+                else:
+                    self.queue = [item for item in self.queue
+                                  if item['task_id'] != request.task_id]
+                    target['state'] = STATE_CANCELLED
+                    response.message = f'{request.task_id} 已从队列移除'
+                response.accepted = True
+                self.get_logger().warn(response.message)
+                return response
+            response.accepted = True
+            response.task_id = target['task_id']
+            response.message = f'{target["task_id"]} 状态={target["state"]} {target["detail"]}'
+            return response
+
+    # ------------------------------------------------------------------ 动作封装
+    def _send_navigation(self, task, pose) -> bool:
+        x, y, yaw = pose
+        if not self.nav_client.wait_for_server(timeout_sec=20.0):
+            task['detail'] = 'Nav2 不可用'
+            return False
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = x
+        goal.pose.pose.position.y = y
+        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        future = self.nav_client.send_goal_async(goal)
+        if not self._wait(future, 20.0) or future.result() is None:
+            task['detail'] = '导航目标未被接受'
+            return False
+        handle = future.result()
+        if not handle.accepted:
+            task['detail'] = '导航目标被拒绝'
+            return False
+        result_future = handle.get_result_async()
+        if not self._wait(result_future, self.nav_timeout_s, task):
+            self.get_logger().warn('导航超时，取消目标')
+            handle.cancel_goal_async()
+            task['detail'] = '导航超时'
+            return False
+        status = result_future.result().status
+        if status != 4:      # 4 = STATUS_SUCCEEDED
+            task['detail'] = f'导航结束状态 {status}'
+            return False
+        return True
+
+    def _call_grasp(self, task, pose=None, release_only=False) -> bool:
+        if not self.grasp_client.wait_for_server(timeout_sec=20.0):
+            task['detail'] = '/grasp_box 不可用'
+            return False
+        goal = GraspBox.Goal()
+        goal.release_only = release_only
+        goal.dry_run = False
+        goal.place_target = task['dest_station']
+        if pose is not None:
+            goal.grasp_pose = pose
+        future = self.grasp_client.send_goal_async(goal)
+        if not self._wait(future, 20.0) or future.result() is None:
+            task['detail'] = '抓取目标未被接受'
+            return False
+        handle = future.result()
+        result_future = handle.get_result_async()
+        if not self._wait(result_future, self.grasp_timeout_s, task):
+            handle.cancel_goal_async()
+            task['detail'] = '抓取超时'
+            return False
+        result = result_future.result().result
+        if not result.success:
+            task['detail'] = f'抓取失败 error_code={result.error_code} {result.message}'
+            task['error_code'] = TaskState.ERROR_GRASP_FAILED
+            return False
+        return True
+
+    def _wait(self, future, timeout_s, task=None) -> bool:
+        """等到 future 完成；期间可被取消."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and rclpy.ok():
+            if future.done():
+                return True
+            if task is not None and task['cancel']:
+                return False
+            time.sleep(0.1)
+        return future.done()
+
+    def _detect(self, task):
+        """调用感知服务取一次目标位姿；返回 (ok, detection)."""
+        if not self.detect_client.wait_for_service(timeout_sec=10.0):
+            task['detail'] = '/perception/detect_object 不可用'
+            return False, None
+        request = DetectObject.Request()
+        request.target_class = task['box_label']
+        request.return_all = True
+        request.min_confidence = 0.5
+        future = self.detect_client.call_async(request)
+        if not self._wait(future, 10.0, task) or future.result() is None:
+            task['detail'] = '感知服务无响应'
+            return False, None
+        response = future.result()
+        if not response.found or not response.detections:
+            task['detail'] = f'未找到 {task["box_label"]}（{response.message}）'
+            return False, None
+        # 与抓取节点的重定位口径一致：取离机器人最近的那个（同类箱可能有多个）
+        best = min(response.detections,
+                   key=lambda item: item.pose.pose.position.x ** 2 +
+                   item.pose.pose.position.y ** 2)
+        return True, best
+
+    # ------------------------------------------------------------------ 视觉伺服
+    def _align(self, task) -> bool:
+        """用感知给出的目标距离做闭环微调，把站距收敛到 stand_off_m ± 容差."""
+        deadline = time.monotonic() + self.align_timeout_s
+        while time.monotonic() < deadline and not task['cancel']:
+            ok, detection = self._detect(task)
+            if not ok:
+                return False
+            position = detection.pose.pose.position
+            error = position.x - self.stand_off_m
+            if abs(error) <= self.align_tolerance_m:
+                self.get_logger().info(
+                    f'对准完成：目标距离 {position.x:.3f} m（目标 {self.stand_off_m} m）')
+                return True
+            speed = math.copysign(min(abs(error) * 0.5, self.align_speed_mps), error)
+            yaw_error = math.atan2(position.y, max(position.x, 1e-3))
+            turn = max(-0.3, min(0.3, -yaw_error))
+            burst_s = min(abs(error) / self.align_speed_mps, 1.5)
+            self.get_logger().info(
+                f'对准：距离 {position.x:.3f} m（差 {error:+.3f} m）前进 {speed:+.3f} m/s '
+                f'持续 {burst_s:.2f}s，偏航修正 {turn:+.3f} rad/s')
+            self._drive(speed, turn, burst_s)
+            time.sleep(0.5)
+        task['detail'] = f'对准超时（{self.align_timeout_s:.0f}s 内未收敛到 {self.stand_off_m} m）'
+        return False
+
+    def _drive(self, linear, angular, seconds) -> None:
+        command = Twist()
+        command.linear.x = linear
+        command.angular.z = angular
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and rclpy.ok():
+            self.velocity_publisher.publish(command)
+            time.sleep(0.05)
+        self.velocity_publisher.publish(Twist())      # 必须显式停：否则底盘会一直走
+
+    # ------------------------------------------------------------------ 主循环
+    def _run_loop(self) -> None:
+        while rclpy.ok():
+            with self.lock:
+                if self.active is None and self.queue:
+                    self.active = self.queue.pop(0)
+                    self.active['state'] = STATE_ACCEPTED
+            if self.active is None:
+                time.sleep(0.2)
+                continue
+            task = self.active
+            try:
+                self._execute(task)
+            except Exception as error:                # noqa: BLE001 - 不让调度线程死掉
+                self.get_logger().error(f'任务 {task["task_id"]} 异常：{error}')
+                self._set_state(STATE_FAILED, f'内部异常：{error}', task.get('progress', 0.0))
+            with self.lock:
+                self.active = None
+            self._publish_state()
+
+    def _execute(self, task) -> None:
+        self.get_logger().info(f'开始执行 {task["task_id"]}')
+        self._set_state(STATE_NAV_TO_SHELF, f'前往取货点 {task["source_shelf"]}', 0.1)
+        if not self._send_navigation(task, self.poses[task['source_shelf']]):
+            return self._fail(task, TaskState.ERROR_NAV_FAILED, '取货点导航失败')
+        if self._cancelled(task):
+            return
+
+        self._set_state(STATE_SEARCHING, f'搜索 {task["box_label"]}', 0.25)
+        detection = None
+        for attempt in range(1, self.detect_attempts + 1):
+            ok, candidate = self._detect(task)
+            if ok:
+                detection = candidate
+                break
+            self.get_logger().warn(f'第 {attempt}/{self.detect_attempts} 次搜索未果：'
+                                   f'{task["detail"]}')
+            time.sleep(1.0)
+        if detection is None:
+            return self._fail(task, TaskState.ERROR_DETECT_FAILED, '未找到目标箱')
+        self.get_logger().info(
+            f'找到目标：({detection.pose.pose.position.x:.3f}, '
+            f'{detection.pose.pose.position.y:.3f}, {detection.pose.pose.position.z:.3f})')
+        if self._cancelled(task):
+            return
+
+        self._set_state(STATE_ALIGNING, '视觉伺服对准站距', 0.4)
+        if not self._align(task):
+            return self._fail(task, TaskState.ERROR_NAV_FAILED, task.get('detail', '对准失败'))
+        if self._cancelled(task):
+            return
+
+        self._set_state(STATE_GRASPING, '抓取', 0.55)
+        ok, fresh = self._detect(task)
+        pose = fresh.pose if ok else detection.pose
+        if not self._call_grasp(task, pose=pose):
+            return self._fail(task, TaskState.ERROR_GRASP_FAILED, task.get('detail', '抓取失败'))
+        if self._cancelled(task):
+            return
+
+        if task['dest_station']:
+            if task['dest_station'] not in self.poses:
+                return self._fail(task, TaskState.ERROR_NAV_FAILED,
+                                  f'未知送达点 {task["dest_station"]}')
+            self._set_state(STATE_NAV_TO_STATION, f'送往 {task["dest_station"]}', 0.75)
+            if not self._send_navigation(task, self.poses[task['dest_station']]):
+                return self._fail(task, TaskState.ERROR_NAV_FAILED, '送达点导航失败')
+            self._set_state(STATE_PLACING, '放置', 0.9)
+            if not self._call_grasp(task, release_only=True):
+                return self._fail(task, TaskState.ERROR_PLACE_FAILED, task.get('detail', '放置失败'))
+
+        self._set_state(STATE_DONE, '完成', 1.0, TaskState.ERROR_NONE)
+        self.get_logger().info(f'{task["task_id"]} 完成')
+
+    def _cancelled(self, task) -> bool:
+        if not task['cancel']:
+            return False
+        self._set_state(STATE_CANCELLED, '已取消', task.get('progress', 0.0),
+                        TaskState.ERROR_CANCELLED)
+        self.get_logger().warn(f'{task["task_id"]} 已取消')
+        return True
+
+    def _fail(self, task, error_code, detail) -> None:
+        self._set_state(STATE_FAILED, detail, task.get('progress', 0.0), error_code)
+        self.get_logger().error(f'{task["task_id"]} 失败：{detail}（error_code={error_code}）')
+
+
+def main(args=None) -> None:
+    """Entry point: spin the task manager on a multi-threaded executor."""
+    rclpy.init(args=args)
+    node = TaskManager()
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()

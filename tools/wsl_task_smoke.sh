@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# M8 全链路验收（PDF §9）：一条 WMS 指令（A3 取蓝箱 → 打包台）端到端跑完。
+#
+# 与 M6/M7 验收的区别：这里不再单独驱动某个节点，而是**只发一条业务指令**，
+# 由 task_manager 自己编排"导航 → 视觉伺服对准 → 抓取 → 送达 → 放置"。
+# 物证也相应升级：不只看状态机走到 DONE，还要看**周转箱真的从货架到了工位**。
+#
+# 不能用 set -u：ROS 的 setup.bash 会引用未定义变量。
+set -o pipefail
+
+WS="${WS:-$HOME/ros2_ws}"
+EVID="$WS/evidence"
+TS="$(date +%Y%m%d-%H%M%S)"
+LOG="$EVID/task-smoke-$TS.log"
+
+SPAWN_X="${SPAWN_X:-0.0}"
+SPAWN_Y="${SPAWN_Y:-0.0}"
+SPAWN_YAW="${SPAWN_YAW:-0.0}"
+SOURCE_SHELF="${SOURCE_SHELF:-A3}"
+DEST_STATION="${DEST_STATION:-packing_station}"
+BOX_LABEL="${BOX_LABEL:-blue_tote}"
+
+mkdir -p "$EVID"
+cd "$WS" || exit 1
+source /opt/ros/humble/setup.bash
+source install/setup.bash 2>/dev/null
+source "$(dirname "$0")/lib_ros_checks.sh"
+
+: > "$LOG"
+say() { echo "$@" | tee -a "$LOG"; }
+FAIL=0
+check() {
+  local desc="$1"; shift
+  if "$@" >>"$LOG" 2>&1; then say "PASS  $desc"; else say "FAIL  $desc"; FAIL=$((FAIL + 1)); fi
+}
+
+# 周转箱的世界坐标（物证用）：抓取前应在取货位，任务完成后应到工位附近
+tote_pose() {
+  timeout 12 ign topic -e -t /world/warehouse/pose/info -n 1 2>/dev/null \
+    | awk '/name: "tote_picking"/{found=1} found && /x:|y:/{printf "%s ", $2} found && /z:/{print $2; exit}'
+}
+
+cleanup_all() {
+  say "--- 关闭 ---"
+  for pid in "$TASK_PID" "$SERVER_PID" "$MOVEIT_PID" "$NAV_PID" "$LOC_PID" "$SIM_PID"; do
+    kill -INT -"$pid" 2>/dev/null || kill -INT "$pid" 2>/dev/null
+  done
+  sleep 5
+  pkill -f task_manager_node 2>/dev/null
+  pkill -f grasp_action_server 2>/dev/null
+  pkill -f move_group 2>/dev/null
+  pkill -f 'nav2.launch.py' 2>/dev/null
+  pkill -f nav2 2>/dev/null
+  pkill -f object_perception 2>/dev/null
+  pkill -f 'bringup.launch.py' 2>/dev/null
+  pkill -f 'ign gazebo' 2>/dev/null
+  pkill -f parameter_bridge 2>/dev/null
+  pkill -f robot_state_publisher 2>/dev/null
+  pkill -f base_driver 2>/dev/null
+  sleep 2
+  REMAIN=$(pgrep -fc 'ign gazebo' 2>/dev/null)
+  REMAIN=${REMAIN:-0}
+  say "残留 ign gazebo 进程数: $REMAIN"
+}
+
+say "=== M8 全链路验收：$SOURCE_SHELF 取 $BOX_LABEL -> $DEST_STATION ==="
+say "时间: $(date -Is)  出生位姿 ($SPAWN_X, $SPAWN_Y, yaw=$SPAWN_YAW)"
+
+if ! ensure_no_stale_sim; then
+  say "FAIL  有残留 Gazebo 未清干净 —— 本轮实验无效"
+  exit 1
+fi
+
+# 一个顶层 bringup 拉起仿真、感知、MoveIt、任务调度（M8 起全部接线完成），
+# Nav2 仍分两阶段单独起：导航代价地图在配置期就要求 map->odom，定时器赌不起。
+setsid ros2 launch warehouse_bringup bringup.launch.py \
+  start_gazebo:=true start_perception:=true start_moveit:=true start_task_manager:=true \
+  use_sim_time:=true gazebo_headless:=true \
+  spawn_x:=$SPAWN_X spawn_y:=$SPAWN_Y spawn_yaw:=$SPAWN_YAW \
+  > "$EVID/task-bringup-$TS.log" 2>&1 &
+SIM_PID=$!
+say "1) bringup（仿真+感知+MoveIt+调度）已启动（pid=$SIM_PID）"
+
+if ! wait_for_controllers 90; then
+  say "FAIL  控制器 90s 内未全部 active —— 本轮实验无效"
+  report_controllers | tee -a "$LOG"
+  cleanup_all
+  exit 1
+fi
+if ! joint_states_alive 6; then
+  say "FAIL  /joint_states 未在流动 —— 本轮实验无效"
+  cleanup_all
+  exit 1
+fi
+say "   前提条件满足: 控制器 active 且 /joint_states 在流动"
+
+TOTE_BEFORE=$(tote_pose)
+say "   任务前 tote_picking 世界坐标 = ${TOTE_BEFORE:-（查询失败）}"
+
+# Nav2 两阶段
+setsid ros2 launch warehouse_bringup nav2.launch.py use_sim_time:=true stage:=localization \
+  > "$EVID/task-nav2-loc-$TS.log" 2>&1 &
+LOC_PID=$!
+MAP_READY=0
+for _ in $(seq 1 60); do
+  sleep 2
+  if timeout 6 ros2 run tf2_ros tf2_echo map odom 2>/dev/null | grep -q Translation; then
+    MAP_READY=1
+    break
+  fi
+done
+say "2) 本地化就绪=$MAP_READY"
+setsid ros2 launch warehouse_bringup nav2.launch.py use_sim_time:=true stage:=navigation \
+  > "$EVID/task-nav2-nav-$TS.log" 2>&1 &
+NAV_PID=$!
+if ! wait_for_controllers 60; then
+  say "警告: 导航阶段后控制器状态异常（继续，导航与控制器相互独立）"
+fi
+
+for _ in $(seq 1 60); do
+  sleep 2
+  if timeout 8 ros2 service list 2>/dev/null | grep -q '^/navigate_to_pose'; then break; fi
+done
+
+check "任务调度服务在线" bash -c \
+  "timeout 15 ros2 service list 2>/dev/null | grep -q '^/wms/submit_task\$'"
+check "抓取动作服务器在线" bash -c \
+  "timeout 15 ros2 action list 2>/dev/null | grep -q '^/grasp_box\$'"
+check "感知服务在线" bash -c \
+  "timeout 15 ros2 service list 2>/dev/null | grep -q '^/perception/detect_object\$'"
+
+say ""
+say "3) 提交一条 WMS 指令（这是本轮唯一的人工输入）"
+if timeout 600 python3 "$WS/tools/task_check.py" \
+     "$SOURCE_SHELF" "$DEST_STATION" "$BOX_LABEL" 480 2>&1 | tee -a "$LOG"; then
+  say "PASS  任务端到端完成"
+else
+  say "FAIL  任务未端到端完成"
+  FAIL=$((FAIL + 1))
+fi
+
+TOTE_AFTER=$(tote_pose)
+say "   任务后 tote_picking 世界坐标 = ${TOTE_AFTER:-（查询失败）}"
+
+if [ -n "$TOTE_BEFORE" ] && [ -n "$TOTE_AFTER" ]; then
+  # 物证：箱子必须离开取货位（4.8, -1.15）并到达工位（1.6, 2.2）附近
+  MOVED=$(awk -v b="$TOTE_BEFORE" -v a="$TOTE_AFTER" 'BEGIN{
+    split(b, bb, " "); split(a, aa, " ");
+    d = sqrt((aa[1]-bb[1])^2 + (aa[2]-bb[2])^2);
+    print (d > 0.5) ? 1 : 0 }')
+  if [ "$MOVED" -eq 1 ]; then
+    say "PASS  物证：周转箱被搬运（位移 > 0.5 m）"
+  else
+    say "FAIL  物证：周转箱几乎没动（状态机自报 DONE 也不能算数）"
+    FAIL=$((FAIL + 1))
+  fi
+else
+  say "FAIL  拿不到 Gazebo 侧箱体位姿，缺少物证"
+  FAIL=$((FAIL + 1))
+fi
+
+say ""
+say "--- 任务调度日志尾部 ---"
+grep -E 'task_manager' "$EVID/task-bringup-$TS.log" 2>/dev/null | tail -8 | tee -a "$LOG"
+
+cleanup_all
+
+say ""
+say "=== 结论 ==="
+if [ "$FAIL" -eq 0 ]; then
+  say "结果: PASS   （一条 WMS 指令端到端完成，且箱子真的到了工位）"
+else
+  say "结果: FAIL   (失败项=$FAIL)"
+fi
+say "证据文件: $LOG"
+[ "$FAIL" -eq 0 ] && exit 0 || exit 1

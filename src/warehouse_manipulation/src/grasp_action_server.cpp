@@ -468,6 +468,24 @@ private:
 
     GoToReadyPose(goal_handle);
 
+    // M8：放置动作 = 只张开夹爪。为什么要放进这个动作而不是让调度层直接发夹爪话题：
+    // 夹爪的驱动、闭环确认与错误码都属于 manipulation 层，调度层不该绕过它去碰硬件话题。
+    if (goal->release_only) {
+      ReportState(goal_handle, "RELEASE", 0.5F);
+      if (!CommandGripper(open_position_)) {
+        result->error_code = GraspBox::Result::ERROR_HARDWARE;
+        result->message = "放置失败：" + last_gripper_error_;
+        goal_handle->abort(result);
+        return;
+      }
+      result->success = true;
+      result->error_code = GraspBox::Result::ERROR_NONE;
+      result->message = "已张开夹爪（放置完成）";
+      ReportState(goal_handle, "DONE", 1.0F);
+      goal_handle->succeed(result);
+      return;
+    }
+
     // 安全兜底：目标位姿必须在 base_link 下（感知节点已保证，这里再挡一道）
     if (goal->grasp_pose.header.frame_id != "base_link") {
       result->message = "grasp_pose 必须在 base_link 下，实际为 " +

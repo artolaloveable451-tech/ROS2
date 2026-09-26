@@ -88,9 +88,15 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('start_moveit')),
     )
 
-    # 任务调度（M8）：尚未接线，开关已在 M1 声明
-    #   M8  start_task_manager   -> warehouse_task_manager/launch/task_manager.launch.py
-    #
+    # 任务调度（M8）：接收 WMS 指令，编排 Nav2 导航 + 视觉伺服对准 + 机械臂抓放
+    task_manager = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource([
+            PathJoinSubstitution([FindPackageShare('warehouse_task_manager'),
+                                  'launch', 'task_manager.launch.py'])
+        ]),
+        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        condition=IfCondition(LaunchConfiguration('start_task_manager')),
+    )
     # 重要：start_nav2 是**真接线**的（会拉起一整套 Nav2）。调用方不要"既传 start_nav2:=true
     # 又单独 ros2 launch nav2.launch.py" —— 那会起两套 Nav2（两个 map_server、两个 amcl、
     # 两个生命周期管理器），服务响应互相抢占，症状是 "Failed to change state for node:
@@ -135,4 +141,5 @@ def generate_launch_description():
 
     return LaunchDescription(declared_arguments + [
         description, imu, base_driver, simulation, navigation, perception, moveit,
+        task_manager,
     ])

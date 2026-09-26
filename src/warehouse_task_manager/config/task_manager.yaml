@@ -1,0 +1,24 @@
+# 任务调度参数（PDF §9）
+#
+# 站距与容差**不是拍脑袋**：
+#   - stand_off_m = 0.47：M6 抓取链实测的可行站距（掌板宽 0.38 m，站近了腕部会撞相机、
+#     站远了 x≈0.50 就到机械臂可达极限）；
+#   - align_tolerance_m = 0.03：抓取几何按厘米标定，容差放宽会让"接近/闭合"落在箱子外面；
+#   - 为什么还要 ALIGNING 这一段：M4 复验实测导航到位误差横向散布 0.16~0.21 m
+#     （收紧 xy_goal_tolerance 后 x 方向已到 0.074~0.089 m，横向仍是散布项），
+#     远大于 0.03 m —— 直接用导航结果去抓，机械臂必然够不到。
+
+task_manager:
+  ros__parameters:
+    stand_off_m: 0.47
+    align_tolerance_m: 0.03
+    align_speed_mps: 0.05           # 对准用爬行速度，宁可慢
+    align_timeout_s: 45.0
+    nav_timeout_s: 180.0
+    grasp_timeout_s: 240.0
+    detect_attempts: 10             # 相机可能被机械臂本体短暂遮挡，多试几次
+    queue_capacity: 3
+    # 站点表："名称,x,y,yaw"（rclpy 参数不支持嵌套字典，用字符串列表传）
+    shelf_poses:
+      - 'A3,4.8,-0.58,-1.5708'              # A3 取货位：面向周转箱，站距由 ALIGNING 收尾
+      - 'packing_station,1.6,1.6,1.5708'    # 打包台前：面向工位
