@@ -1,11 +1,15 @@
 amcl:
   ros__parameters:
     use_sim_time: true
-    alpha1: 0.2
-    alpha2: 0.2
-    alpha3: 0.2
-    alpha4: 0.2
-    alpha5: 0.2
+    # 里程计噪声模型：官方默认 alphas=0.2 是给**真机**噪声里程计标定的，仿真里里程计接近理想，
+    # 这么大的噪声会让 AMCL 自己撒粒子、不相信里程计 —— 表现为 map->odom 缓慢漂移。
+    # 实测（M4 精度离群）：四次终点的真实误差 0.174/0.171/0.187/**0.378** m，
+    # 而 Nav2 在 map 系内以 0.25 容差判成功 —— 说明漂的是定位而不是控制。
+    alpha1: 0.02
+    alpha2: 0.02
+    alpha3: 0.02
+    alpha4: 0.02
+    alpha5: 0.02
     base_frame_id: base_footprint
     beam_skip_distance: 0.5
     beam_skip_error_threshold: 0.9
@@ -14,10 +18,12 @@ amcl:
     global_frame_id: map
     lambda_short: 0.1
     laser_likelihood_max_dist: 2.0
-    laser_max_range: 100.0
-    laser_min_range: -1.0
+    # 与实际传感器一致：gpu_lidar 的量程是 0.12~12.0 m，写 100 会让 AMCL 期待比传感器
+    # 能给出的更远的回波，影响似然场打分
+    laser_max_range: 12.0
+    laser_min_range: 0.12
     laser_model_type: likelihood_field
-    max_beams: 60
+    max_beams: 90
     max_particles: 2000
     min_particles: 500
     odom_frame_id: odom
@@ -31,8 +37,9 @@ amcl:
     sigma_hit: 0.2
     tf_broadcast: true
     transform_tolerance: 1.0
-    update_min_a: 0.2
-    update_min_d: 0.25
+    # 更频繁地做扫描匹配修正（默认 0.25 m / 0.2 rad 在 4 m 行程里只修正十几次）
+    update_min_a: 0.1
+    update_min_d: 0.10
     z_hit: 0.5
     z_max: 0.05
     z_rand: 0.5
@@ -128,8 +135,12 @@ controller_server:
     general_goal_checker:
       stateful: true
       plugin: nav2_controller::SimpleGoalChecker
-      xy_goal_tolerance: 0.25
-      yaw_goal_tolerance: 0.25
+      # 到位容差**必须收紧到对接级**：官方默认 0.25 m 意味着"离目标 25 cm 就算到"，
+      # 实测终点误差 0.17~0.38 m 几乎全来自这个容差（机器人 x 总是停在 3.66~3.77 而目标 3.9，
+      # 是"差一点没到"而不是随机漂移）。而抓取站距 0.47 m 是按厘米标定的 ——
+      # 导航差 25 cm，机械臂就够不到，M8 的"导航→抓取"全链路会直接断在这里。
+      xy_goal_tolerance: 0.10
+      yaw_goal_tolerance: 0.15
     FollowPath:
       plugin: dwb_core::DWBLocalPlanner
       debug_trajectory_details: true
@@ -154,7 +165,8 @@ controller_server:
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 0.2
-      xy_goal_tolerance: 0.25
+      # DWB 内部也用到位容差判定"停稳"（RotateToGoal 等 critic 依赖它），与 goal_checker 保持一致
+      xy_goal_tolerance: 0.10
       trans_stopped_velocity: 0.25
       short_circuit_trajectory_evaluation: true
       stateful: true
