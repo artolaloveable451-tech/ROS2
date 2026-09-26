@@ -12,6 +12,7 @@ import time
 import rclpy
 from nav_msgs.msg import OccupancyGrid
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from tf2_ros import Buffer, TransformListener
 
 FREE_MAX = 30        # 0~30 视作可通行
@@ -25,7 +26,11 @@ class CostmapProbe(Node):
     def __init__(self) -> None:
         super().__init__('costmap_probe')
         self.latest = None
-        self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self._on_map, 1)
+        # Nav2 的代价地图话题是 **transient_local**（latched）：默认的 volatile 订阅者
+        # 只能等到下一次发布（1 Hz）才收得到，若订阅时机不巧就会一直"没收到"。
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self._on_map, qos)
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
 

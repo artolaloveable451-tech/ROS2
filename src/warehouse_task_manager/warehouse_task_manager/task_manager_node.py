@@ -535,6 +535,15 @@ class TaskManager(Node):
         if self._cancelled(task):
             return
 
+        # 抓完先退开一点再上路。为什么必须退：视觉伺服是一路**前顶**的，车体常常停到离货架
+        # 0.4 m 以内，而 nav2 的 robot_radius 也是 0.4 m —— 机器人自身落进致命格后，全局规划
+        # 对它就是"无解"。实测症状：Nav2 报 `failed to generate a valid path to ...`，
+        # 恢复行为 spin 又报 `Collision Ahead`，任务卡死在"送达点导航失败"。
+        # 地图净距实测（tools/map_reachability.py）：y=-0.75 时 0.60 m、y=-0.95 时 0.35 m、
+        # y=-1.05 在 0.4 m 半径下已不可达；退开 0.35 m 就能回到 0.6 m 以上。
+        self.get_logger().info('抓取完成：先倒车 0.35 m 脱离货架膨胀区，再前往工位')
+        self._drive(-0.07, 0.0, 5.0)
+
         if task['dest_station']:
             if task['dest_station'] not in self.poses:
                 return self._fail(task, TaskState.ERROR_NAV_FAILED,
