@@ -75,6 +75,31 @@ def reachable_from(width, height, resolution, pixels, start_cell, radius_m):
     return seen
 
 
+def clearance_map(width, height, pixels, resolution):
+    """Return per-cell distance (m) to the nearest occupied/unknown cell."""
+    blocked = bytearray(width * height)
+    for row in range(height):
+        for column in range(width):
+            blocked[row * width + column] = 0 if pixels[row * width + column] >= FREE_THRESHOLD else 1
+    dist = [None] * (width * height)
+    queue = deque()
+    for index in range(width * height):
+        if blocked[index]:
+            dist[index] = 0.0
+            queue.append(index)
+    while queue:
+        index = queue.popleft()
+        row, column = divmod(index, width)
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            rr, cc = row + dr, column + dc
+            if 0 <= rr < height and 0 <= cc < width:
+                nxt = rr * width + cc
+                if dist[nxt] is None:
+                    dist[nxt] = dist[index] + resolution
+                    queue.append(nxt)
+    return dist
+
+
 def main() -> int:
     """Report reachability of the requested goals from the start pose."""
     yaml_path = sys.argv[1] if len(sys.argv) > 1 else \
@@ -84,6 +109,17 @@ def main() -> int:
         [(1.6, 1.6), (1.6, 1.35)]
     width, height, resolution, origin, pixels = load_map(yaml_path)
     print(f'{yaml_path}: {width}x{height} res={resolution} origin={origin} start={start}')
+    # 净距分析：定位误差实测 ±0.26 m，若路线穿过净距 < 0.3 m 的通道，
+    # 机器人很容易被判进致命格 —— 之后全局规划对它"无解"（M8 实测中段失败的样子）。
+    dist = clearance_map(width, height, pixels, resolution)
+    print('  净距（到最近障碍/未知格的距离）:')
+    for gx, gy in [start] + goals:
+        column, row = to_cell(gx, gy, width, height, resolution, origin)
+        if 0 <= column < width and 0 <= row < height:
+            print(f'    ({gx}, {gy}) 净距 = {dist[row * width + column]:.2f} m')
+    tight = [(index, value) for index, value in enumerate(dist)
+             if value is not None and 0.0 < value < 0.30]
+    print(f'  全图净距 < 0.30 m 的格子数 = {len(tight)}（这些地方定位稍偏就会踩进致命格）')
     for radius in (DEFAULT_RADIUS_M, 0.3, 0.2):
         start_cell = to_cell(*start, width, height, resolution, origin)
         seen = reachable_from(width, height, resolution, pixels, start_cell, radius)
