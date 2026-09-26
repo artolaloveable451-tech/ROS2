@@ -75,10 +75,14 @@ public:
     velocity_scaling_ = declare_parameter("velocity_scaling", 0.2);
     acceleration_scaling_ = declare_parameter("acceleration_scaling", 0.2);
     plan_timeout_s_ = declare_parameter("plan_timeout_s", 10.0);
-    gripper_timeout_s_ = declare_parameter("gripper_timeout_s", 6.0);
+    // 夹爪闭环窗口按**实测的更新循环停顿**给足余量：tools/joint_state_watch.py 实测
+    // /joint_states 在机械臂轨迹执行期间每 0.33 s 停一次、最长停 2.55 s（150 s 里 415 次
+    // 超过 100 ms 的空档）。夹爪命令由同一个 ros2_control 更新循环施加，窗口给 6 s 时
+    // 会"看起来完全不响应"。15 s 足以跨过实测最长停顿。
+    gripper_timeout_s_ = declare_parameter("gripper_timeout_s", 15.0);
     gripper_poll_s_ = declare_parameter("gripper_poll_s", 0.15);
     gripper_tolerance_ = declare_parameter("gripper_tolerance", 0.005);
-    settle_time_s_ = declare_parameter("settle_time_s", 0.8);
+    settle_time_s_ = declare_parameter("settle_time_s", 1.5);
 
     gripper_publisher_ = create_publisher<std_msgs::msg::Float64MultiArray>(
       "/gripper_controller/commands", 10);
@@ -564,8 +568,8 @@ private:
   double velocity_scaling_{0.2};
   double acceleration_scaling_{0.2};
   double plan_timeout_s_{10.0};
-  double settle_time_s_{0.8};
-  double gripper_timeout_s_{6.0};
+  double settle_time_s_{1.5};
+  double gripper_timeout_s_{15.0};
   double gripper_poll_s_{0.15};
   double gripper_tolerance_{0.005};
 
