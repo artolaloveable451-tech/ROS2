@@ -157,11 +157,14 @@ private:
     double right = 0.0;
     double left_effort = 0.0;
     double right_effort = 0.0;
+    double left_velocity = 0.0;
+    double right_velocity = 0.0;
     bool found_left = false;
     bool found_right = false;
     for (size_t index = 0; index < message->name.size(); ++index) {
       const bool has_position = index < message->position.size();
       const bool has_effort = index < message->effort.size();
+      const bool has_velocity = index < message->velocity.size();
       if (message->name[index] == "gripper_left_joint") {
         if (has_position) {
           left = message->position[index];
@@ -170,6 +173,9 @@ private:
         if (has_effort) {
           left_effort = message->effort[index];
         }
+        if (has_velocity) {
+          left_velocity = message->velocity[index];
+        }
       } else if (message->name[index] == "gripper_right_joint") {
         if (has_position) {
           right = message->position[index];
@@ -177,6 +183,9 @@ private:
         }
         if (has_effort) {
           right_effort = message->effort[index];
+        }
+        if (has_velocity) {
+          right_velocity = message->velocity[index];
         }
       }
     }
@@ -192,6 +201,10 @@ private:
       finger_left_effort_ = left_effort;
       finger_right_effort_ = right_effort;
       grip_effort_ = 0.5 * (std::fabs(left_effort) + std::fabs(right_effort));
+      // M8 失败快照用：指关节速度。闭环超时时若速度也为 0，说明控制器根本没出力；
+      // 若速度非 0 而位置不动，则是机械卡阻 —— 两者排查方向完全不同。
+      finger_left_velocity_ = left_velocity;
+      finger_right_velocity_ = right_velocity;
       has_gripper_state_ = true;
     }
   }
@@ -242,10 +255,12 @@ private:
     }
     const double initial = 0.5 * (finger_left_ + finger_right_);
     const double target = 0.5 * position;
+    int publish_count = 0;
     const auto deadline = std::chrono::steady_clock::now() +
       std::chrono::duration<double>(gripper_timeout_s_);
     while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
       PublishGripperOnce(position);
+      ++publish_count;
       SleepFor(gripper_poll_s_);
       const double travelled = 0.5 * (finger_left_ + finger_right_);
       const bool reached = std::fabs(travelled - target) <= gripper_tolerance_;
@@ -259,7 +274,10 @@ private:
       std::to_string(gripper_timeout_s_) + "s 内未产生任何行程（" +
       (has_gripper_state_ ? "关节状态正常" : "未收到关节状态") + "，实测 left=" +
       std::to_string(finger_left_) + " right=" + std::to_string(finger_right_) +
-      "，开口=" + std::to_string(finger_gap_) + "）";
+      "，开口=" + std::to_string(finger_gap_) + "，已下发 " +
+      std::to_string(publish_count) + " 次，指速度 left=" +
+      std::to_string(finger_left_velocity_) + " right=" +
+      std::to_string(finger_right_velocity_) + "）";
     RCLCPP_ERROR(get_logger(), "%s", last_gripper_error_.c_str());
     return false;
   }
@@ -639,11 +657,10 @@ private:
         continue;
       }
 
-      if (!goal->place_target.empty()) {
-        // M6 只做到"抓起并抬离"；真正的工位放置由 M8 的 Task Manager 指定目标点后完成
-        ReportState(goal_handle, "RELEASE_IN_PLACE", 0.95F);
-        CommandGripper(open_position_);
-      }
+      // **不要**在这里按 place_target 非空就松手。M8 实测：任务管理器把 dest_station 填进
+      // place_target 只是"告知目的地"，而这里立刻松手会把箱子丢在货架前的地上
+      // （实测：箱子被带出 0.33 m 后落到世界 z=0.15，任务随即失败，且动作还以**空结果** abort）。
+      // 松手必须由调用方在到达工位后用 release_only=true 显式请求 —— Task Manager 正是这么做的。
 
       result->success = true;
       result->error_code = GraspBox::Result::ERROR_NONE;
@@ -657,6 +674,13 @@ private:
     if (result->message.empty()) {
       result->message = "超过最大尝试次数仍未抓稳";
     }
+    if (result->error_code == GraspBox::Result::ERROR_NONE) {
+      // 实测踩过：success=false 却 error_code=0（ERROR_NONE），任务端只能打印
+      // "抓取失败 error_code=0"，排查时完全看不出原因。这里必须给一个明确码。
+      result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
+    }
+    RCLCPP_WARN(get_logger(), "抓取失败（%d 次尝试后放弃，error_code=%d）：%s",
+      result->attempts, result->error_code, result->message.c_str());
     goal_handle->abort(result);
   }
 
@@ -678,6 +702,9 @@ private:
   double plan_timeout_s_{10.0};
   double settle_time_s_{1.5};
   double gripper_timeout_s_{15.0};
+  // M8 失败快照用：指关节速度（0 = 控制器没出力；非 0 而位置不动 = 机械卡阻）
+  double finger_left_velocity_{0.0};
+  double finger_right_velocity_{0.0};
   double gripper_poll_s_{0.15};
   double gripper_tolerance_{0.005};
 
