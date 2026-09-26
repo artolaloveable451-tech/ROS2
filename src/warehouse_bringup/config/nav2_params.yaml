@@ -21,7 +21,7 @@ amcl:
     # 与实际传感器一致：gpu_lidar 的量程是 0.12~12.0 m，写 100 会让 AMCL 期待比传感器
     # 能给出的更远的回波，影响似然场打分
     laser_max_range: 12.0
-    laser_min_range: 0.12
+    laser_min_range: 0.60
     laser_model_type: likelihood_field
     max_beams: 90
     max_particles: 2000

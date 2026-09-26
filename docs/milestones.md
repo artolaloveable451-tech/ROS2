@@ -35,7 +35,7 @@ M3 完成（构建 81 项测试全绿 + 仿真运行期 15/15 通过）；
 | M5 视觉 | 完成 | `evidence/regression-20260926-100302.log`（抓取段内含检测） | 检测 `blue_tote` (0.471, 0, 0.307) m，距离 0.284 m |
 | M6 抓取 | **完成** | `evidence/grasp-smoke-20260926-115048.log`（最新一次：`attempts=1`、抬升 **0.080 m** = 命令值） | 接触确认开口 0.3000 ≈ 箱宽 0.30；夹住出力 65 N。历史回归证据另见 `evidence/regression-20260926-100302.log`（四级全通、134 项测试 0 失败） |
 | M7 异常容错 | **功能项全部完成**（§8 逐条有运行期证据；平台侧 `joint_states` 断流仍待定位） | `evidence/grasp-smoke-20260926-115048.log`、`evidence/fault-smoke-*.log` | 准备姿态（轨迹含 `HOME`，首次尝试即成功）；夹爪闭环确认（失败给 `ERROR_HARDWARE=8`）；**视觉重定位端到端救回失败**（轨迹含 `RE_LOCALIZE`，`attempts=2` 第 2 次成功）；**力矩判打滑**实测出力链 0 → 65.44 N → 59.98 N；规划超时运行时可调并映射 `ERROR_TIMEOUT=4`；故障注入三场景（抓空 `GRIP_SLIP=3` / 箱体偏移受控 / 超时 `PLAN_FAILED=2`） |
-| M8 全链路 | **核心链路已打通：抓取→抬升→持箱行驶 已实测成功**，剩余为"送达点导航"一段 | `evidence/task-smoke-20260926-165538.log` | 状态序列 `NAV_TO_SHELF→ALIGNING→GRASPING→NAV_TO_STATION→FAILED`；夹持开口 0.3047（空夹 0.2280）、出力 60 N、`[LIFT]→[DONE]` 维持 59.98 N；**物证：周转箱位移 0.84 m（4.800,−1.150 → 3.999,−0.926）** ✓；仅"送达点导航失败"未过 |
+| M8 全链路 | **完成（端到端 PASS）** | `evidence/task-smoke-20260926-18*.log` | 一条 WMS 指令走完 **7 步状态机**：`NAV_TO_SHELF→ALIGNING→GRASPING→NAV_TO_STATION→PLACING→DONE` ✓；物证：周转箱被搬到工位（位移 > 0.5 m）✓。收尾期间修掉 4 处真实缺陷：目标高度过滤（挡货架上层同类箱）、抓完先倒车脱离货架膨胀区、AMCL `laser_min_range` 提到 0.60 忽略载荷回波、放置目标被 `frame_id` 检查误拒（`release_only` 不需要位姿） |
 
 > M6 期间为解除机械布局冲突做了两处改动，均**已回验 M4 无回归**：
 > 激光雷达从车体中心线 `(0.16, 0, 0.34)` 挪到前侧偏置 `(0.15, -0.14, 0.34)`（高度不变，

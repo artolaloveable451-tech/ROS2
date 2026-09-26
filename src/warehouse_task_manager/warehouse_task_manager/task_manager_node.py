@@ -313,6 +313,22 @@ class TaskManager(Node):
             task['detail'] = '抓取目标未被接受'
             return False
         handle = future.result()
+        if not handle.accepted:
+            # 目标被拒绝时 get_result_async() 会**立刻返回默认结果**（success=false、
+            # error_code=0、message 为空），直接当成"抓取失败"会把真实原因完全掩盖。
+            # M8 实测：放置阶段的 release goal 被拒，任务只打印 "抓取失败 error_code=0 "
+            # 且不做任何重试，链路就断在最后一步。拒绝多半是瞬时的（上一目标尚未收尾），
+            # 所以这里显式重试一次并把原因说清楚。
+            self.get_logger().warn('/grasp_box 目标未被接受（服务器忙或 goal 非法），1 s 后重试')
+            time.sleep(1.0)
+            retry = self.grasp_client.send_goal_async(goal)
+            if not self._wait(retry, 20.0) or retry.result() is None:
+                task['detail'] = '/grasp_box 目标未被接受（重试无响应）'
+                return False
+            handle = retry.result()
+            if not handle.accepted:
+                task['detail'] = '/grasp_box 目标未被接受（重试后仍被拒）'
+                return False
         result_future = handle.get_result_async()
         if not self._wait(result_future, self.grasp_timeout_s, task):
             handle.cancel_goal_async()

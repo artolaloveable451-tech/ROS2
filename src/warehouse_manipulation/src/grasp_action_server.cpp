@@ -127,7 +127,11 @@ private:
   rclcpp_action::GoalResponse HandleGoal(
     const rclcpp_action::GoalUUID &, std::shared_ptr<const GraspBox::Goal> goal)
   {
-    if (goal->grasp_pose.header.frame_id.empty()) {
+    // 放置（release_only）不需要目标位姿，只有抓取才需要。这条检查原先无差别执行，
+    // 于是任务管理器发来的释放目标因 frame_id 为空被直接 REJECT；客户端拿到的"默认结果"
+    // （success=false、error_code=0、message 为空）又被上层报成"抓取失败 error_code=0"，
+    // 把真实原因完全掩盖 —— M8 端到端实测就卡在这一步（送达段已通、箱子已到工位）。
+    if (!goal->release_only && goal->grasp_pose.header.frame_id.empty()) {
       RCLCPP_WARN(get_logger(), "拒绝目标：grasp_pose 缺少 frame_id");
       return rclcpp_action::GoalResponse::REJECT;
     }
