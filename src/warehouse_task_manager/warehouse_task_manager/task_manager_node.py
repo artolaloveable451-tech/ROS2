@@ -24,6 +24,7 @@ from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from tf2_ros import Buffer, TransformListener
 
 from warehouse_msgs.action import GraspBox
 from warehouse_msgs.msg import TaskState
@@ -55,6 +56,7 @@ class TaskManager(Node):
         self.declare_parameter('grasp_timeout_s', 240.0)
         self.declare_parameter('detect_attempts', 10)
         self.declare_parameter('queue_capacity', 3)
+        self.declare_parameter('nav_goal_tolerance_m', 0.15)
         self.declare_parameter('shelf_poses', [
             'A3,4.8,-0.58,-1.5708',
             'packing_station,1.6,1.6,1.5708',
@@ -68,6 +70,7 @@ class TaskManager(Node):
         self.grasp_timeout_s = float(self.get_parameter('grasp_timeout_s').value)
         self.detect_attempts = int(self.get_parameter('detect_attempts').value)
         self.queue_capacity = int(self.get_parameter('queue_capacity').value)
+        self.nav_goal_tolerance_m = float(self.get_parameter('nav_goal_tolerance_m').value)
         self.poses = self._parse_poses(self.get_parameter('shelf_poses').value)
 
         self.lock = threading.Lock()
@@ -89,6 +92,10 @@ class TaskManager(Node):
         self.grasp_client = ActionClient(self, GraspBox, '/grasp_box', callback_group=group)
         self.detect_client = self.create_client(DetectObject, '/perception/detect_object',
                                                 callback_group=group)
+        # 用 TF 判断"是否已经在目标附近"：Nav2 对零位移目标会直接失败（实测：机器人已在
+        # 取货点上时 NAV_TO_SHELF 报失败），这类情况下应该跳过导航而不是判任务失败。
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         self.create_timer(1.0, self._publish_state)
         self.worker = threading.Thread(target=self._run_loop, daemon=True)
@@ -222,8 +229,26 @@ class TaskManager(Node):
             return response
 
     # ------------------------------------------------------------------ 动作封装
+    def _distance_to(self, pose) -> float:
+        """机器人当前位置到目标点的平面距离（拿不到 TF 时返回 inf）。"""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                'map', 'base_footprint', rclpy.time.Time())
+        except Exception:                              # noqa: BLE001 - TF 未就绪是常态
+            return float('inf')
+        dx = pose[0] - transform.transform.translation.x
+        dy = pose[1] - transform.transform.translation.y
+        return math.hypot(dx, dy)
+
     def _send_navigation(self, task, pose) -> bool:
         x, y, yaw = pose
+        # 已经在目标附近就别调 Nav2：它对零位移目标会失败（实测踩过），
+        # 而"已经在取货点"在 M8 编排里是完全正常的场景（例如上一条任务刚走完）。
+        remaining = self._distance_to(pose)
+        if remaining < self.nav_goal_tolerance_m:
+            self.get_logger().info(
+                f'当前位置距目标仅 {remaining:.3f} m（< {self.nav_goal_tolerance_m} m），跳过导航')
+            return True
         if not self.nav_client.wait_for_server(timeout_sec=20.0):
             task['detail'] = 'Nav2 不可用'
             return False

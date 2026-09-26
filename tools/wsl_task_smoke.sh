@@ -34,6 +34,11 @@ check() {
   if "$@" >>"$LOG" 2>&1; then say "PASS  $desc"; else say "FAIL  $desc"; FAIL=$((FAIL + 1)); fi
 }
 
+# 真实订阅者侧的就绪判定（不用 ros2 topic hz —— 本机在负载下给过假阴性）
+probe_ready() {
+  timeout 30 python3 "$WS/tools/layer_check.py" 6 2>/dev/null | grep -q "OK   $1"
+}
+
 # 周转箱的世界坐标（物证用）：抓取前应在取货位，任务完成后应到工位附近
 tote_pose() {
   timeout 12 ign topic -e -t /world/warehouse/pose/info -n 1 2>/dev/null \
@@ -129,14 +134,60 @@ check "抓取动作服务器在线" bash -c \
 check "感知服务在线" bash -c \
   "timeout 15 ros2 service list 2>/dev/null | grep -q '^/perception/detect_object\$'"
 
+# 感知链路的**数据面**前提条件：M8 比 M6/M7 多背 Nav2 + move_group + 调度，负载更重，
+# 而实测 /joint_states 会周期性断流（415 次 >100ms 空档、最长 2.55s）—— 相机桥接同样可能被拖停。
+# 上一轮端到端失败时我只查了"服务在线"，没查"图像/检测在流动"，白追了一轮。
+if ! probe_ready /camera/color/image_raw; then
+  say "FAIL  相机无图像 —— 感知不可能工作，本轮实验无效"
+  cleanup_all
+  exit 1
+fi
+if ! probe_ready /perception/detections; then
+  say "FAIL  /perception/detections 无输出 —— 感知链路未工作，本轮实验无效"
+  cleanup_all
+  exit 1
+fi
+say "   前提条件满足: 相机出图且 /perception/detections 在流动"
+
 say ""
 say "3) 提交一条 WMS 指令（这是本轮唯一的人工输入）"
-if timeout 600 python3 "$WS/tools/task_check.py" \
-     "$SOURCE_SHELF" "$DEST_STATION" "$BOX_LABEL" 480 2>&1 | tee -a "$LOG"; then
+# 后台跑任务，同时盯状态：一旦进入 SEARCHING（或失败），立刻**抓现场** ——
+# 相机画面 + AMCL 认为的位姿。上一轮只读日志，追了一轮也没判断出"相机到底看到了什么"。
+timeout 600 python3 "$WS/tools/task_check.py" \
+  "$SOURCE_SHELF" "$DEST_STATION" "$BOX_LABEL" 480 > "$EVID/task-check-$TS.log" 2>&1 &
+TASK_RUN_PID=$!
+GRABBED=0
+for _ in $(seq 1 240); do
+  sleep 2
+  STATE=$(timeout 8 ros2 topic echo --once /task_manager/state --field state 2>/dev/null | head -1)
+  if [ "$STATE" = "SEARCHING" ] || [ "$STATE" = "ALIGNING" ] || [ "$STATE" = "FAILED" ]; then
+    say "   状态=$STATE —— 抓现场（相机 + AMCL 位姿 + odom 真值朝向）"
+    python3 "$WS/tools/camera_grab.py" "$WS/evidence/task-search-$TS.png" 20 | tee -a "$LOG"
+    timeout 10 ros2 topic echo --once /amcl_pose --field pose.pose.position 2>/dev/null \
+      | head -4 | tee -a "$LOG"
+    # 朝向必须和位置一起看：M8 实测出现过"位置距目标 4 cm、相机却只拍到空地" ——
+    # 那是**车头朝向错了**（Nav2 按自己的位姿估计判到位）。用 odom 的真值 yaw 与
+    # AMCL 估计的 yaw 对照，就能区分"真朝向偏了"还是"只是估计偏了"。
+    say "   AMCL 估计朝向: $(timeout 8 ros2 topic echo --once /amcl_pose \
+      --field pose.pose.orientation 2>/dev/null | tr '\n' ' ')"
+    say "   odom 真值朝向: $(timeout 8 ros2 topic echo --once /odom \
+      --field pose.pose.orientation 2>/dev/null | tr '\n' ' ')"
+    GRABBED=1
+    break
+  fi
+  if ! kill -0 "$TASK_RUN_PID" 2>/dev/null; then break; fi
+done
+wait "$TASK_RUN_PID"
+TASK_RC=$?
+cat "$EVID/task-check-$TS.log" | tee -a "$LOG"
+if [ "$TASK_RC" -eq 0 ]; then
   say "PASS  任务端到端完成"
 else
   say "FAIL  任务未端到端完成"
   FAIL=$((FAIL + 1))
+fi
+if [ "$GRABBED" -ne 1 ]; then
+  say "注意: 没抓到 SEARCHING 时刻的现场（状态推进过快或未进入该阶段）"
 fi
 
 TOTE_AFTER=$(tote_pose)

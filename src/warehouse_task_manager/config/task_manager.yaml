@@ -18,6 +18,7 @@ task_manager:
     grasp_timeout_s: 240.0
     detect_attempts: 10             # 相机可能被机械臂本体短暂遮挡，多试几次
     queue_capacity: 3
+    nav_goal_tolerance_m: 0.15      # 已在目标 0.15 m 内就跳过导航（Nav2 对零位移目标会失败）
     # 站点表："名称,x,y,yaw"（rclpy 参数不支持嵌套字典，用字符串列表传）
     shelf_poses:
       - 'A3,4.8,-0.58,-1.5708'              # A3 取货位：面向周转箱，站距由 ALIGNING 收尾
