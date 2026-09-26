@@ -33,6 +33,7 @@ mkdir -p "$EVID"
 cd "$WS" || exit 1
 source /opt/ros/humble/setup.bash
 source install/setup.bash 2>/dev/null
+source "$(dirname "$0")/lib_ros_checks.sh"
 
 : > "$LOG"
 say() { echo "$@" | tee -a "$LOG"; }
@@ -53,12 +54,32 @@ tote_z() {
 say "=== M6 抓取运行期验收 ==="
 say "时间: $(date -Is)  出生位姿 ($SPAWN_X, $SPAWN_Y, yaw=$SPAWN_YAW)"
 
+if ! ensure_no_stale_sim; then
+  say "FAIL  有残留 Gazebo 未清干净，起栈会连到旧 controller_manager —— 本轮实验无效"
+  exit 1
+fi
+say "已确认无残留仿真"
+
 setsid ros2 launch warehouse_bringup bringup.launch.py \
   start_gazebo:=true start_perception:=true use_sim_time:=true gazebo_headless:=true \
   spawn_x:=$SPAWN_X spawn_y:=$SPAWN_Y spawn_yaw:=$SPAWN_YAW \
   > "$SIM_LOG" 2>&1 &
 SIM_PID=$!
 say "1) 仿真 + 感知已启动（pid=$SIM_PID）"
+
+# 硬门槛：先用 ensure_no_stale_sim 确认没有残留仿真（残留会让 spawner 连到旧
+# controller_manager，控制器起不来），再确认控制器 active 且 /joint_states 在流动。
+# 详见 lib_ros_checks.sh 的说明 —— M7 诊断期间被这个坑连废三轮验收。
+if ! wait_for_controllers 90; then
+  say "FAIL  控制器 90s 内未全部 active —— 本轮实验无效，直接判失败"
+  report_controllers | tee -a "$LOG"
+  exit 1
+fi
+if ! joint_states_alive 6; then
+  say "FAIL  /joint_states 未在流动 —— 本轮实验无效，直接判失败"
+  exit 1
+fi
+say "   前提条件满足: 四个控制器 active 且 /joint_states 在流动"
 
 # 就绪判据一律用**真实订阅者**（tools/layer_check.py），不用 `ros2 topic hz`：
 # 后者在本机合并负载下给过假阴性 —— M6 本轮它报 "检测=0"，可抓取客户端明明收到了

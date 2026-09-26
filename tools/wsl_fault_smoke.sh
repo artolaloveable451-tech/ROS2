@@ -36,6 +36,7 @@ mkdir -p "$EVID"
 cd "$WS" || exit 1
 source /opt/ros/humble/setup.bash
 source install/setup.bash 2>/dev/null
+source "$(dirname "$0")/lib_ros_checks.sh"
 
 : > "$LOG"
 say() { echo "$@" | tee -a "$LOG"; }
@@ -79,7 +80,14 @@ stop_stack() {
 
 start_stack() {
   local tag="$1"
-  if ! pgrep -f 'ros2|move_group|ign gazebo' >/dev/null 2>&1; then
+  # 发栈前必须先清干净残留仿真：残留会让新 spawner 连到旧 controller_manager，
+  # 控制器起不来、/joint_states 一帧都没有（M7 诊断期间被这个坑连废三轮验收）。
+  if ! ensure_no_stale_sim; then
+    say "FAIL  有残留 Gazebo 未清干净 —— 本轮实验无效，直接判失败"
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+  if ! pgrep -f 'ros2|move_group' >/dev/null 2>&1; then
     rm -f /dev/shm/fastrtps_* 2>/dev/null
     ros2 daemon stop >/dev/null 2>&1
   fi
@@ -88,6 +96,32 @@ start_stack() {
     spawn_x:=$SPAWN_X spawn_y:=$SPAWN_Y spawn_yaw:=$SPAWN_YAW \
     > "$EVID/fault-$tag-sim-$TS.log" 2>&1 &
   SIM_PID=$!
+  # 硬门槛：控制器没起来时 /joint_states 一帧都没有，夹爪必然"零行程"，
+  # 那是**无效实验**而不是容错缺陷（详见 lib_ros_checks.sh 的说明）。
+  if ! wait_for_controllers 90; then
+    say "  控制器 90s 内未全部 active，重试一次起栈"
+    report_controllers | tee -a "$LOG"
+    stop_stack
+    setsid ros2 launch warehouse_bringup bringup.launch.py \
+      start_gazebo:=true start_perception:=true use_sim_time:=true gazebo_headless:=true \
+      spawn_x:=$SPAWN_X spawn_y:=$SPAWN_Y spawn_yaw:=$SPAWN_YAW \
+      > "$EVID/fault-$tag-sim-retry-$TS.log" 2>&1 &
+    SIM_PID=$!
+    if ! wait_for_controllers 90; then
+      say "FAIL  控制器始终未就绪（gz_ros2_control 未加载）—— 本轮实验无效，直接判失败"
+      report_controllers | tee -a "$LOG"
+      stop_stack
+      say "证据文件: $LOG"
+      exit 1
+    fi
+  fi
+  if ! joint_states_alive 6; then
+    say "FAIL  /joint_states 未在流动 —— 本轮实验无效，直接判失败"
+    stop_stack
+    say "证据文件: $LOG"
+    exit 1
+  fi
+  say "  前提条件满足: 四个控制器 active 且 /joint_states 在流动"
   DET_READY=0
   for _ in $(seq 1 25); do
     if probe_ready /perception/detections; then DET_READY=1; break; fi
@@ -126,7 +160,7 @@ say "=== 场景 A：抓空（捕获位姿后把箱子挪到机器人身后 4.8/+
 # 重定位会正确地找到它的新位置并改抓新目标 —— 那是"恢复"而不是"抓空"，测不到抓空判定。
 # 挪到身后（相机朝 −y 看）后感知找不到目标，重定位走"沿用原位姿"分支，
 # 夹爪这才在空中闭合 —— 于是本场景同时验证两条：抓空判定、以及重定位找不到时的回退。
-start_stack a
+start_stack a || exit 1
 if [ -n "$SET_POSE_SERVICE" ]; then
   ( sleep 3; move_tote 4.8 0.60 ) &
   if timeout 300 python3 "$WS/tools/fault_probe.py" 3 180 7 2>&1 | tee -a "$LOG"; then
@@ -138,9 +172,9 @@ if [ -n "$SET_POSE_SERVICE" ]; then
     # 允许带记录地复跑一次：复跑过程本身写进证据，不掩盖抖动。
     say "WARN  场景 A 首次结果非 GRIP_SLIP（疑似夹爪平台抖动），带记录复跑一次"
     stop_stack
-    start_stack a-retry
+    start_stack a-retry || exit 1
     if [ -n "$SET_POSE_SERVICE" ]; then
-      ( sleep 3; move_tote 4.8 -1.55 ) &
+      ( sleep 3; move_tote 4.8 0.60 ) &
     fi
     if timeout 300 python3 "$WS/tools/fault_probe.py" 3 180 7 2>&1 | tee -a "$LOG"; then
       say "PASS  场景 A（复跑）：空中无物时按 GRIP_SLIP(3) 受控失败"
@@ -158,7 +192,7 @@ stop_stack
 # ---------------------------------------------------------------- 场景 B：箱体偏移
 say ""
 say "=== 场景 B：箱体偏移（箱子侧移 0.05 m，感知应跟随真实位置并改变接近方向）==="
-start_stack b
+start_stack b || exit 1
 if [ -n "$SET_POSE_SERVICE" ]; then
   move_tote 4.85 -1.15
   sleep 8
@@ -179,7 +213,7 @@ stop_stack
 # ---------------------------------------------------------------- 场景 C：规划超时
 say ""
 say "=== 场景 C：规划超时（运行时把 plan_timeout_s 设为 0.001 s）==="
-start_stack c
+start_stack c || exit 1
 if timeout 10 ros2 param set /grasp_action_server plan_timeout_s 0.001 >/dev/null 2>&1; then
   sleep 2
   if timeout 300 python3 "$WS/tools/fault_probe.py" "4|2" 200 2>&1 | tee -a "$LOG"; then

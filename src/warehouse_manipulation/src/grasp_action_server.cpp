@@ -68,6 +68,7 @@ public:
     // M7：失败后重试前先重新问感知（视觉重定位）
     relocalize_on_retry_ = declare_parameter("relocalize_on_retry", true);
     relocalize_timeout_s_ = declare_parameter("relocalize_timeout_s", 3.0);
+    relocalize_max_shift_ = declare_parameter("relocalize_max_shift", 0.15);
     target_class_ = declare_parameter("target_class", std::string("blue_tote"));
     min_confidence_ = declare_parameter("min_confidence", 0.5);
     grip_contact_threshold_ = declare_parameter("grip_contact_threshold", 0.005);
@@ -306,7 +307,11 @@ private:
     }
     auto request = std::make_shared<warehouse_msgs::srv::DetectObject::Request>();
     request->target_class = target_class_;
-    request->return_all = false;
+    // 要**全部**候选而不是"最优"：场景里可能有多个同类蓝箱（货架上的周转箱），
+    // 服务返回的"最优"很可能是货架上那个 —— 实测踩过：重定位把目标从 (0.47,0,0.31)
+    // 换成了货架箱 (0.90,-0.14,0.72)，随后预抓取规划必然失败（MoveIt 码 -27 ABORT）。
+    // 重定位的语义是"**同一个箱子**再看一次"，所以按离当前目标的距离挑。
+    request->return_all = true;
     request->min_confidence = static_cast<float>(min_confidence_);
     auto future = detection_client_->async_send_request(request);
     if (future.wait_for(std::chrono::duration<double>(relocalize_timeout_s_)) !=
@@ -321,7 +326,22 @@ private:
         response ? response->message.c_str() : "无响应");
       return false;
     }
-    const auto & fresh = response->detections.front().pose;
+    // 选离当前目标**最近**的候选：重定位的语义是"同一个箱子再看一次"，
+    // 而不是"随便找一个同类箱子"。移动过的箱子位移通常在厘米级，
+    // 货架上的另一个箱子则会离得很远（后面用 relocalize_max_shift_ 兜住）。
+    const auto * best_candidate = &response->detections.front();
+    double best_distance = 1e9;
+    for (const auto & candidate : response->detections) {
+      const double ddx = candidate.pose.pose.position.x - target.pose.position.x;
+      const double ddy = candidate.pose.pose.position.y - target.pose.position.y;
+      const double ddz = candidate.pose.pose.position.z - target.pose.position.z;
+      const double distance = std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+      if (distance < best_distance) {
+        best_distance = distance;
+        best_candidate = &candidate;
+      }
+    }
+    const auto & fresh = best_candidate->pose;
     if (fresh.header.frame_id != "base_link") {
       RCLCPP_WARN(get_logger(), "视觉重定位返回的坐标系不是 base_link（%s），忽略",
         fresh.header.frame_id.c_str());
@@ -330,11 +350,21 @@ private:
     const double dx = fresh.pose.position.x - target.pose.position.x;
     const double dy = fresh.pose.position.y - target.pose.position.y;
     const double dz = fresh.pose.position.z - target.pose.position.z;
+    const double shift = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (shift > relocalize_max_shift_) {
+      // 最近的候选也离得太远：宁可沿用原位姿，也不要"改抓另一个箱子"
+      RCLCPP_WARN(get_logger(),
+        "视觉重定位位移 %.3f m 超过允许的 %.3f m（最近候选在 (%.3f, %.3f, %.3f)），沿用原位姿",
+        shift, relocalize_max_shift_, fresh.pose.position.x, fresh.pose.position.y,
+        fresh.pose.position.z);
+      return false;
+    }
     RCLCPP_INFO(get_logger(),
-      "视觉重定位：(%+.3f, %+.3f, %+.3f) -> (%+.3f, %+.3f, %+.3f)，位移 %.4f m（耗时 %.1f ms）",
+      "视觉重定位：(%+.3f, %+.3f, %+.3f) -> (%+.3f, %+.3f, %+.3f)，位移 %.4f m"
+      "（%zu 个候选，耗时 %.1f ms）",
       target.pose.position.x, target.pose.position.y, target.pose.position.z,
       fresh.pose.position.x, fresh.pose.position.y, fresh.pose.position.z,
-      std::sqrt(dx * dx + dy * dy + dz * dz), static_cast<double>(response->elapsed_ms));
+      shift, response->detections.size(), static_cast<double>(response->elapsed_ms));
     target = fresh;
     return true;
   }
@@ -586,6 +616,7 @@ private:
   rclcpp::Client<warehouse_msgs::srv::DetectObject>::SharedPtr detection_client_;
   bool relocalize_on_retry_{true};
   double relocalize_timeout_s_{3.0};
+  double relocalize_max_shift_{0.15};
   std::string target_class_{"blue_tote"};
   double min_confidence_{0.5};
 };

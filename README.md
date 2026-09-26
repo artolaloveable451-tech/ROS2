@@ -200,8 +200,10 @@ M6 证据（**最终，单一全级别回归文件**）：`evidence/regression-2
 | 夹爪命令**闭环确认**（位置话题无锁存，单次下发会静默丢失） | 完成 | 失败时给出 `ERROR_HARDWARE=8` 与明确原因，而不是含糊的"抓空" |
 | 规划超时**运行时可调** + 超时独立错误码 | 完成 | `ros2 param set plan_timeout_s` 立刻生效；`MoveTo` 返回 MoveIt 码并映射 `ERROR_TIMEOUT=4` |
 | 瞬时故障交给外层重试（而非立即放弃） | 完成 | 失败时 `continue` 走下一次尝试，保留 `attempts` 对账 |
-| **失败后重试前视觉重定位** | 完成（已编译并接入；完整运行期验收受夹爪抖动阻塞） | 新增 `/perception/detect_object` 客户端：第 2 次起重新问感知，找到则改用新位姿、找不到则沿用原位姿并记录；反馈状态 `RE_LOCALIZE` |
+| **失败后重试前视觉重定位** | 完成（**已端到端验证**） | 状态机轨迹出现 `RE_LOCALIZE` 且救回失败：`attempts=2`，第 2 次成功抬起 0.074 m。选候选时取"离当前目标最近"的一个并限制最大位移 —— 否则会被货架上的另一个蓝箱骗走（实测踩过：目标从 (0.47,0,0.31) 被换成 (0.90,-0.14,0.72)，预抓取规划随即 ABORT） |
 | 故障注入工具 | 完成 | `tools/fault_probe.py`（按期望错误码判定）+ `tools/wsl_fault_smoke.sh`（三场景、每场景独立起栈） |
+| 验收前提条件硬门槛 | 完成 | `tools/lib_ros_checks.sh`：发栈前 `ensure_no_stale_sim`（清残留并等真清零）、起栈后 `wait_for_controllers` + `joint_states_alive`；不满足就判"本轮无效"而不是继续跑出假结论 |
+| `/joint_states` 连续性探针 | 完成 | `tools/joint_state_watch.py`（逐帧统计断流与缺关节） |
 
 **故障注入实测**（`evidence/fault-smoke-*.log`，**三场景全通**）：
 
@@ -219,18 +221,18 @@ M6 证据（**最终，单一全级别回归文件**）：`evidence/regression-2
    10781 帧、平均 71.9 Hz，但 **>100 ms 的空档 415 次**（早期每 0.33 s 停一次），
    **最长间隔 2.55 s**；期间两指关节从不缺失（12 关节恒定），所以是**断流而不是丢帧**。
    ros2_control 的更新循环若停摆，夹爪命令的施加也会跟着停 —— 与"夹爪偶发零行程"的现象一致。
-   把夹爪闭环窗口从 6 s 放大到 15 s **并未解决**（只是把失败耗时拉长），说明不止是窗口问题。
-2. **栈本身在负载下不保证起得来**：一次空闲对照里，四个控制器 spawner 反复报
-   `Could not contact service /controller_manager/list_controllers`，控制器始终没加载、
-   `/joint_states` 一帧都没有 —— 该次对照因此**无效**（不能据此声称"停顿与机械臂运动相关"，
-   此前那个相关性只有时间重合作为依据，我已撤回该说法）。
-   已排除的假设累计四个：FastRTPS UDP-only 设置、控制器状态卡死、`set_pose` 搬箱、共用会话。
-   而独立测夹爪（`gripper_check.py` 命令阶梯）从未失败。
+   把夹爪闭环窗口从 6 s 放大到 15 s **并未解决**（只是把失败耗时拉长）。
+2. ~~栈在负载下不保证起得来~~ **已更正：这条结论是错的**。真正原因是**我自己的脚本留下了
+   残留仿真**：一个 pid 5305 的旧 `ign gazebo` 还在跑，新 spawner 于是连到**旧**
+   controller_manager，报 `Controller 'gripper_controller' can not be configured from
+   'active' state` / `already loaded`，控制器起不来、`/joint_states` 一帧都没有。
+   现象酷似"平台不稳定"，实际是清理不彻底 —— 已加 `ensure_no_stale_sim`（发栈前强制清 + 等真清零）。
+   顺带说明：**加门槛这件事本身救了我一次** —— 门槛先把"半起栈"挡在门外，
+   否则我还会继续把无效实验当成容错缺陷去追。
 
-影响：抓取类验收会**间歇**以 `ERROR_HARDWARE=8` 受控失败（有明确原因、不崩不挂），
-但验收结果会抖动。**下一步优先做**：① 起栈后**断言控制器可用**（`/controller_manager/list_controllers`
-有响应且四个控制器 active）再继续，杜绝"半起栈"导致的无效验收；② 用 `joint_state_watch.py`
-在**确认控制器已加载**的前提下重做空闲/运动对照，定位断流是物理步进还是控制器循环所致。
+影响：夹爪仍会**间歇**以 `ERROR_HARDWARE=8` 受控失败（有明确原因、不崩不挂）。
+**下一步**：在门槛保证的前提下，用 `joint_state_watch.py` 重做空闲/运动对照，定位断流来自
+物理步进还是控制器循环；之后再补 M7 最后一项（力矩/宽度反馈判打滑）。
 
 > **M6 期间踩的坑（这条链上每一环都独立地骗过我一次，务必按顺序看）**
 >
