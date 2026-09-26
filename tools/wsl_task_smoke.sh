@@ -45,6 +45,18 @@ tote_pose() {
     | awk '/name: "tote_picking"/{found=1} found && /x:|y:/{printf "%s ", $2} found && /z:/{print $2; exit}'
 }
 
+# **Gazebo 真值**位姿（模型名 warehouse_robot，见 sim.launch.py 的 -name）。
+# 为什么必须拿它：M8 实测"位置距目标 4 cm、朝向偏 3°、相机却只拍到空地"，
+# 光有 odom 与 AMCL 分不清是"位姿估计全错"还是"传感器看到的不对" ——
+# odom 是轮式里程计（自己算的），AMCL 是雷达匹配（依赖地图），两者都可能一致地错。
+# 只有 Gazebo 里的模型位姿是不依赖任何估计的真值。
+robot_truth() {
+  timeout 12 ign topic -e -t /world/warehouse/pose/info -n 1 2>/dev/null \
+    | awk '/name: "warehouse_robot"/{f=1} f && /x:|y:|z:|w:/{v[n++]=$2}
+           f && n>=7{printf "x=%.3f y=%.3f z=%.3f  yaw=%.1f°\n", v[0], v[1], v[2],
+                     2*atan2(v[5], v[6])*57.29578; exit}'
+}
+
 cleanup_all() {
   say "--- 关闭 ---"
   for pid in "$TASK_PID" "$SERVER_PID" "$MOVEIT_PID" "$NAV_PID" "$LOC_PID" "$SIM_PID"; do
@@ -172,6 +184,7 @@ for _ in $(seq 1 240); do
       --field pose.pose.orientation 2>/dev/null | tr '\n' ' ')"
     say "   odom 真值朝向: $(timeout 8 ros2 topic echo --once /odom \
       --field pose.pose.orientation 2>/dev/null | tr '\n' ' ')"
+    say "   **Gazebo 真值**: $(robot_truth)"
     GRABBED=1
     break
   fi

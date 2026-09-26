@@ -7,8 +7,8 @@
 base_driver:
   ros__parameters:
     wheel_radius: 0.075      # 与 xacro 的 wheel_radius 一致
-    half_base_x: 0.175       # wheel_base_x / 2
-    half_base_y: 0.160       # wheel_base_y / 2
+    half_base_x: 0.15        # wheel_base_x / 2 = 0.30 / 2
+    half_base_y: 0.20        # wheel_base_y / 2 = 0.40 / 2（必须 > half_base_x，否则转不动）
     max_wheel_speed: 30.0    # rad/s，与关节 limit 一致
     wheel_joints:
       - front_left_wheel_joint

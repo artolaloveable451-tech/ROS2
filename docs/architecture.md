@@ -196,6 +196,14 @@ IDLE → ACCEPTED → NAV_TO_SHELF → SEARCHING → ALIGNING → GRASPING
 | 感知阈值（HSV/置信度） | `warehouse_perception/config/perception.yaml` | M5 |
 | launch 开关 | `bringup.launch.py` 的声明参数 | M1 |
 
+> **几何硬约束（M8 实测教训）**：底盘必须满足 **半轮距 > 半轴距**。Fortress 默认引擎 DART
+> 不支持 ODE 的 `fdir1` 方向摩擦，原地转向只能靠四轮侧向擦地实现，于是"转向驱动力矩 ∝ 半轮距"
+> 必须大于"擦地阻力矩 ∝ 半轴距"；否则**轮子照转、车体不转**，而 odom 由实测轮速积分，
+> 会谎报 yaw（表现为 AMCL 与 Gazebo 真值不一致、导航原地"自认在转"）。
+> 现存取值：轮距 0.40 / 轴距 0.30（半值 0.20 / 0.15）。改尺寸必须同步 5 处：`urdf`、
+> `kinematics.py`、`base_driver.yaml`、`base_driver_node.py`、`test_kinematics.py`。
+> 同时注意：各向同性摩擦下侧移不可行，故 Nav2 只按差速模型配置（`max_vel_y: 0.0`）。
+
 ### 待定项（需要拍板，标注在此以免遗忘）
 
 | 编号 | 待定内容 | 现状与倾向 |

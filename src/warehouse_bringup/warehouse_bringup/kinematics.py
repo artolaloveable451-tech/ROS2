@@ -12,9 +12,11 @@ from typing import Tuple
 class MecanumGeometry:
     """Wheel radius and the two lever arms of the IK matrix."""
 
+    # 必须与 urdf 的 wheel_base_x / wheel_base_y 一致（单一真源约束，见 architecture.md §7）。
+    # 半轮距 > 半轴距：DART 只有各向同性摩擦，否则原地转向被侧向擦地力矩卡死。
     wheel_radius: float = 0.075
-    half_base_x: float = 0.175
-    half_base_y: float = 0.160
+    half_base_x: float = 0.15
+    half_base_y: float = 0.20
     max_wheel_speed: float = 30.0
 
     @property

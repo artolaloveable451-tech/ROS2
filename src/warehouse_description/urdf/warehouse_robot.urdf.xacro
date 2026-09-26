@@ -27,8 +27,12 @@
   <!-- 麦轮 -->
   <xacro:property name="wheel_radius"  value="0.075"/>
   <xacro:property name="wheel_width"   value="0.040"/>
-  <xacro:property name="wheel_base_x"  value="0.35"/>
-  <xacro:property name="wheel_base_y"  value="0.32"/>
+  <!-- 轮距必须**大于**轴距**，否则原地转向在物理上被卡死（M8 实测缺陷的根因）：
+       Fortress 默认引擎 DART 不支持 ODE 的 fdir1 方向摩擦，圆柱轮只有各向同性摩擦，
+       于是"转向驱动力矩 ∝ 半轮距"对抗"侧向擦地阻力矩 ∝ 半轴距"。实测 0.16 / 0.175 = 0.91 < 1
+       时 yaw 全程 0°（轮子照转、车体不动）；现取 0.20 / 0.15 = 1.33 > 1。见 docs/milestones.md M8。 -->
+  <xacro:property name="wheel_base_x"  value="0.30"/>
+  <xacro:property name="wheel_base_y"  value="0.40"/>
   <xacro:property name="wheel_mass"    value="1.2"/>
 
   <!-- base_link 取在轮轴高度：轮心与 base_link 同高，轮子才真正着地 -->
@@ -124,8 +128,18 @@
   <material name="wheel_dark"><color rgba="0.15 0.15 0.18 1.0"/></material>
   <material name="gripper_metal"><color rgba="0.65 0.68 0.72 1.0"/></material>
 
-  <!-- ==================== 麦轮宏 ==================== -->
-  <xacro:macro name="mecanum_wheel" params="name x y">
+  <!-- ==================== 麦轮宏 ====================
+       物理诚实说明（M8 实测推翻了早先的近似）：
+       早先四个轮子的关节轴都写死 `0 1 0`，而轮子分布在 ±y 两侧 —— 同一正速度在左右两侧
+       意味着**相反的世界方向**，于是"旋转指令"在物理上被抵消/搅住。实测（tools/wsl_motion_probe.sh）：
+         ① 纯前进 ✓ 正常    ② 纯旋转 ✗ 真值 yaw 完全不变    ③ 纯侧移 ✗ 不动
+       而里程计按完整麦轮模型反推，**谎报**了根本没发生的转向（M8 现场：定位认为转了 −85°，
+       Gazebo 真值 0°）。修法：轴按 sign 镜像，"关节正速度 = 车轮向前滚"对四个轮子都成立，
+       这样 kinematics.py 里的 IK/FK（本就是按这个约定写的）才自洽。
+       另外：Fortress 默认物理引擎是 DART，**不支持 ODE 的 fdir1 方向性摩擦**，所以
+       "用方向性摩擦近似辊子"这条并不成立 —— 侧移在本仿真里做不到（导航栈也不需要：
+       DWB 配的是差速模型 max_vel_y=0）。摩擦与力矩按"能蹭得动"给，转动才不会被搅死。 -->
+  <xacro:macro name="mecanum_wheel" params="name x y sign">
     <link name="${name}_wheel_link">
       <visual>
         <origin xyz="0 0 0" rpy="${pi / 2} 0 0"/>
@@ -137,11 +151,9 @@
         <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
         <surface>
           <friction>
-            <!-- fdir1 沿车体 x（滚动方向）高摩擦；侧向 mu2 低摩擦，近似麦轮的辊子滑动 -->
             <ode>
-              <mu>1.0</mu>
-              <mu2>0.05</mu2>
-              <fdir1>1 0 0</fdir1>
+              <mu>0.6</mu>
+              <mu2>0.6</mu2>
             </ode>
           </friction>
         </surface>
@@ -153,8 +165,8 @@
       <parent link="base_link"/>
       <child link="${name}_wheel_link"/>
       <origin xyz="${x} ${y} 0" rpy="0 0 0"/>
-      <axis xyz="0 1 0"/>
-      <limit effort="20.0" velocity="30.0"/>
+      <axis xyz="0 ${sign} 0"/>
+      <limit effort="60.0" velocity="30.0"/>
       <dynamics damping="0.02" friction="0.01"/>
     </joint>
   </xacro:macro>
@@ -183,10 +195,14 @@
 
   <!-- ==================== 四个麦轮 ==================== -->
   <!-- 车体 x 向前、y 向左；fl=前左, fr=前右, rl=后左, rr=后右 -->
-  <xacro:mecanum_wheel name="front_left"  x="${wheel_base_x / 2}"  y="${wheel_base_y / 2}"/>
-  <xacro:mecanum_wheel name="front_right" x="${wheel_base_x / 2}"  y="${-wheel_base_y / 2}"/>
-  <xacro:mecanum_wheel name="rear_left"   x="${-wheel_base_x / 2}" y="${wheel_base_y / 2}"/>
-  <xacro:mecanum_wheel name="rear_right"  x="${-wheel_base_x / 2}" y="${-wheel_base_y / 2}"/>
+  <!-- sign 全部取 +1：**不要镜像**。圆柱轮（轴沿 y）在 ±y 两侧本来就同向 ——
+       "关节正速度 = 车体前进"对左右都成立。实验记录：镜像右侧轴之后，纯前进指令变成后退
+       （tools/wsl_motion_probe.sh 实测真值 x 0→-0.188），说明镜像方向搞反了。
+       保留 sign 形参只是为了将来换真实辊子模型时好改。 -->
+  <xacro:mecanum_wheel name="front_left"  x="${wheel_base_x / 2}"  y="${wheel_base_y / 2}"  sign="1"/>
+  <xacro:mecanum_wheel name="front_right" x="${wheel_base_x / 2}"  y="${-wheel_base_y / 2}" sign="1"/>
+  <xacro:mecanum_wheel name="rear_left"   x="${-wheel_base_x / 2}" y="${wheel_base_y / 2}"  sign="1"/>
+  <xacro:mecanum_wheel name="rear_right"  x="${-wheel_base_x / 2}" y="${-wheel_base_y / 2}" sign="1"/>
 
   <!-- ==================== IMU ==================== -->
   <link name="imu_link">

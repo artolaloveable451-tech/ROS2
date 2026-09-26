@@ -12,7 +12,7 @@ from warehouse_bringup.kinematics import (
     yaw_to_quaternion,
 )
 
-GEOMETRY = MecanumGeometry(wheel_radius=0.075, half_base_x=0.175, half_base_y=0.160)
+GEOMETRY = MecanumGeometry(wheel_radius=0.075, half_base_x=0.15, half_base_y=0.20)
 
 
 @pytest.mark.parametrize('twist', [

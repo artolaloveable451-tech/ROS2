@@ -1,4 +1,4 @@
-# 交接说明（M0–M6 已完成，M7/M8 未开始）
+# 交接说明（M0–M7 已完成，M8 收尾中）
 
 > 本文面向"接手继续做"和"验收评审"两种用途：先给可复现的验收命令，再给已知限制与坑，
 > 最后给 M7/M8 的具体入口。技术细节与踩坑记录见 [`../README.md`](../README.md)，
@@ -67,6 +67,14 @@ Windows 侧镜像改动必须 `powershell -ExecutionPolicy Bypass -File tools\sy
    不设 `IGN_GAZEBO_SYSTEM_PLUGIN_PATH=/opt/ros/humble/lib` 则没有 controller_manager（很隐蔽）。
 8. **本机 PowerShell 是 5.1**：脚本用 `powershell -ExecutionPolicy Bypass -File` 调用，
    `sync.ps1` 必须存成 UTF-8 **带 BOM**，不能用 `||` / `??`。
+
+9. **底盘几何是硬约束：必须 轮距 > 轴距**（半轮距 0.20 > 半轴距 0.15）。Fortress 默认引擎
+   DART 不支持 `fdir1` 方向摩擦，原地转向只能靠"擦地"完成；若半轮距 ≤ 半轴距，
+   **轮子照转、车体不转**，而 odom（实测轮速积分）会谎报 yaw，表现为"AMCL 与真值不一致、
+   导航原地打转却自认在转"。改底盘尺寸时必须同时改 5 处（urdf / kinematics.py /
+   base_driver.yaml / base_driver_node.py / test_kinematics.py）。详见 `docs/milestones.md` 的 M8 小节。
+10. **侧移（`linear.y`）在本仿真里不可信**：各向同性摩擦下没有辊子效应，实测伴随 −68° 寄生偏航。
+    Nav2 的 DWB 是差速模型（`max_vel_y: 0.0`）从不下发侧移，所以不阻断链路，但**不要拿侧移当证据**。
 
 ## 4. M7（异常容错，PDF §8）入口
 

@@ -36,8 +36,8 @@ class BaseDriver(Node):
         super().__init__('base_driver')
 
         self.declare_parameter('wheel_radius', 0.075)
-        self.declare_parameter('half_base_x', 0.175)
-        self.declare_parameter('half_base_y', 0.160)
+        self.declare_parameter('half_base_x', 0.15)
+        self.declare_parameter('half_base_y', 0.20)
         self.declare_parameter('max_wheel_speed', 30.0)
         self.declare_parameter('wheel_joints', DEFAULT_WHEEL_JOINTS)
         self.declare_parameter('cmd_vel_topic', '/cmd_vel')
