@@ -63,6 +63,7 @@ class TaskManager(Node):
         self.declare_parameter('nav_timeout_s', 180.0)
         self.declare_parameter('grasp_timeout_s', 240.0)
         self.declare_parameter('detect_attempts', 10)
+        self.declare_parameter('target_max_height_m', 0.45)
         self.declare_parameter('queue_capacity', 3)
         self.declare_parameter('nav_goal_tolerance_m', 0.15)
         self.declare_parameter('shelf_poses', [
@@ -86,6 +87,7 @@ class TaskManager(Node):
         self.nav_timeout_s = float(self.get_parameter('nav_timeout_s').value)
         self.grasp_timeout_s = float(self.get_parameter('grasp_timeout_s').value)
         self.detect_attempts = int(self.get_parameter('detect_attempts').value)
+        self.target_max_height_m = float(self.get_parameter('target_max_height_m').value)
         self.queue_capacity = int(self.get_parameter('queue_capacity').value)
         self.nav_goal_tolerance_m = float(self.get_parameter('nav_goal_tolerance_m').value)
         self.poses = self._parse_poses(self.get_parameter('shelf_poses').value)
@@ -355,6 +357,15 @@ class TaskManager(Node):
         best = min(response.detections,
                    key=lambda item: item.pose.pose.position.x ** 2 +
                    item.pose.pose.position.y ** 2)
+        # 但"最近"还不够：世界里有 5 个蓝箱，货架上层那两个在 base_link 里更高也更远，
+        # 一旦最大色块落在它们身上，对准就会朝 2.8 m 外的箱子一路空转（实测对准 45 s 超时），
+        # 抓取点高度也会跳到 z≈0.51（不是取货箱竖直侧面的 0.23~0.38）。
+        # 取货箱贴着托盘，其侧面中心高度上限约 0.40 m —— 用高度把上层箱挡掉，分离很干净。
+        height = float(best.pose.pose.position.z)
+        if height > self.target_max_height_m:
+            task['detail'] = (f'{task["box_label"]} 候选高度 {height:.3f} m 超过上限 '
+                              f'{self.target_max_height_m:.2f} m（多半是货架上层的同类箱）')
+            return False, None
         return True, best
 
     # ------------------------------------------------------------------ 视觉伺服
