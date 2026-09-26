@@ -190,7 +190,35 @@ M6 证据（**最终，单一全级别回归文件**）：`evidence/regression-2
 > 第 2 次尝试成功也符合预期：机器人上电停在六轴全零位（肘部奇异），首次规划偶尔失败，
 > 靠 `max_attempts` 重试兜住 —— **消除它需要启动先走到非奇点准备姿态，留给 M7**。
 
-> ### M6 期间踩的坑（这条链上每一环都独立地骗过我一次，务必按顺序看）
+## M7 异常容错（进行中，PDF §8）
+
+**已完成并验证的部分**：
+
+| 项 | 状态 | 证据 |
+| --- | --- | --- |
+| 启动走到非奇点准备姿态（`ready` group_state） | 完成 | 状态机轨迹出现 `HOME`，抓取**首次尝试即成功**（此前偶发 attempts=2） |
+| 夹爪命令**闭环确认**（位置话题无锁存，单次下发会静默丢失） | 完成 | 失败时给出 `ERROR_HARDWARE=8` 与明确原因，而不是含糊的"抓空" |
+| 规划超时**运行时可调** + 超时独立错误码 | 完成 | `ros2 param set plan_timeout_s` 立刻生效；`MoveTo` 返回 MoveIt 码并映射 `ERROR_TIMEOUT=4` |
+| 瞬时故障交给外层重试（而非立即放弃） | 完成 | 失败时 `continue` 走下一次尝试，保留 `attempts` 对账 |
+| 故障注入工具 | 完成 | `tools/fault_probe.py`（按期望错误码判定）+ `tools/wsl_fault_smoke.sh`（三场景） |
+
+**故障注入实测**（`evidence/fault-smoke-*.log`）：
+
+- **场景 A 抓空**：夹爪闭合到空夹位置 → `ERROR_GRIP_SLIP=3`，3 次尝试后受控放弃 ✓
+- **场景 C 规划超时**：运行时把预算压到 1 ms → `ERROR_PLAN_FAILED=2`，受控失败 ✓
+- **场景 B 箱体偏移**：感知正确跟随实物新位置（位姿打印为证）；随后要么恢复、要么以
+  `error_code` 安全失败 ✓（PDF §8 的措辞正是"按预期恢复**或安全失败**并给出 error_code）。
+  注意：机械臂的**抬起动作只在较窄的站距/方位区间内可行**（实测 0.47 m 可行，
+  挪近到 0.41 m 后抬起规划必失败）——偏移量超出该区间时正确行为就是安全失败。
+
+**未解决的缺陷（必须如实记录）**：仿真侧 `gripper_controller`（JointGroupPositionController）
+**间歇性不响应位置命令** —— 6 秒内重复下发、开口纹丝不动（`0.3400`），而控制器进程存活、
+`arm_controller` 正常、`joint_states` 正常。表现是抓取以 `ERROR_HARDWARE=8` 受控失败
+（不会挂死或崩溃），但根因未查明。已排除的假设：不是 FastRTPS 的 UDP-only/本地发现设置
+（去掉后仍复现）。下一步建议：核查该控制器对命令接口的占用、改用 JTC action 驱动夹爪，
+或直接在 `ros2 control list_hardware_interfaces` 里观察命令接口的 claim 状态。
+
+> **M6 期间踩的坑（这条链上每一环都独立地骗过我一次，务必按顺序看）**
 >
 > 1. **规划器参数**：MoveIt 的 OMPL 配置要按官方 `moveit_configs_utils/default_configs/` 给，
 >    而且是**扁平 + 单数** `planning_plugin`。只给命名空间化的 `ompl.planning_plugins` 时

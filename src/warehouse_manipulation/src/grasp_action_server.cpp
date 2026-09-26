@@ -61,11 +61,17 @@ public:
     approach_retreat_ = declare_parameter("approach_retreat", 0.10);
     lift_height_ = declare_parameter("lift_height", 0.08);
     lift_retreat_ = declare_parameter("lift_retreat", 0.10);
+    // M7：接单前先走到非奇点的准备姿态（SRDF group_state），消除零位奇异导致的首次规划失败
+    home_state_ = declare_parameter("home_state", std::string("ready"));
+    home_on_first_goal_ = declare_parameter("home_on_first_goal", true);
     grip_contact_threshold_ = declare_parameter("grip_contact_threshold", 0.005);
     max_attempts_ = declare_parameter("max_attempts", 3);
     velocity_scaling_ = declare_parameter("velocity_scaling", 0.2);
     acceleration_scaling_ = declare_parameter("acceleration_scaling", 0.2);
     plan_timeout_s_ = declare_parameter("plan_timeout_s", 10.0);
+    gripper_timeout_s_ = declare_parameter("gripper_timeout_s", 6.0);
+    gripper_poll_s_ = declare_parameter("gripper_poll_s", 0.15);
+    gripper_tolerance_ = declare_parameter("gripper_tolerance", 0.005);
     settle_time_s_ = declare_parameter("settle_time_s", 0.8);
 
     gripper_publisher_ = create_publisher<std_msgs::msg::Float64MultiArray>(
@@ -152,13 +158,45 @@ private:
     }
   }
 
-  void PublishGripper(double position)
+  void PublishGripperOnce(double position)
   {
     std_msgs::msg::Float64MultiArray command;
     // 控制器按 joints 顺序接收：先左后右，位置同为正（各自沿 +y 合拢）
     command.data = {position, position};
     gripper_publisher_->publish(command);
-    std::this_thread::sleep_for(std::chrono::duration<double>(settle_time_s_));
+  }
+
+  void SleepFor(double seconds)
+  {
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+  }
+
+  // 下发夹爪位置并**闭环确认它真的动了**。
+  // 为什么不能只 publish 一次：位置命令话题**没有锁存（latched）**，控制器还没就绪或消息
+  // 丢失时，单次下发会静默失效 —— M7 故障注入实测到这一幕：闭合命令后开口纹丝不动在 0.3400
+  // （全开），三次尝试全被判"夹爪未动作"，而表面上状态机走得好好的。
+  // 因此这里在超时窗口内重复下发，直到实测行程"到位"或"确实开始动（被东西挡住）"。
+  bool CommandGripper(double position)
+  {
+    const double initial = 0.5 * (finger_left_ + finger_right_);
+    const double target = 0.5 * position;
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::duration<double>(gripper_timeout_s_);
+    while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
+      PublishGripperOnce(position);
+      SleepFor(gripper_poll_s_);
+      const double travelled = 0.5 * (finger_left_ + finger_right_);
+      const bool reached = std::fabs(travelled - target) <= gripper_tolerance_;
+      const bool responded = std::fabs(travelled - initial) >= gripper_tolerance_;
+      if (reached || responded) {
+        SleepFor(settle_time_s_);        // 让关节状态稳定下来，供 VERIFY_GRIP 判定
+        return true;
+      }
+    }
+    RCLCPP_ERROR(get_logger(),
+      "夹爪命令 %.4f 在 %.1fs 内未产生任何行程（控制器未驱动/关节名不匹配/消息未送达）",
+      position, gripper_timeout_s_);
+    return false;
   }
 
   void ReportState(const std::shared_ptr<GoalHandleGraspBox> & goal_handle,
@@ -174,22 +212,42 @@ private:
       finger_gap_);
   }
 
-  bool MoveTo(const geometry_msgs::msg::PoseStamped & target, const std::string & label)
+  // 返回 MoveIt 错误码而不是 bool：M7 要区分"规划失败"与"规划超时"
+  // （PDF §8 要求给出明确的 error_code；把超时混进"规划失败"会让上位机无法区分
+  //  "这个位姿不行"和"时间不够，可以加时间重试"）。
+  moveit::core::MoveItErrorCode MoveTo(const geometry_msgs::msg::PoseStamped & target,
+    const std::string & label)
   {
+    // 每次规划都重读超时参数：这样 `ros2 param set /grasp_action_server plan_timeout_s ...`
+    // 立刻生效。只在 initialize() 里设一次的话，运行时改参数完全无效 ——
+    // M7 的超时故障注入就是靠这一条（实测：注入前场景 C 根本没测到超时）。
+    if (get_parameter("plan_timeout_s", plan_timeout_s_)) {
+      move_group_->setPlanningTime(plan_timeout_s_);
+    }
     move_group_->setStartStateToCurrentState();
     move_group_->setPoseTarget(target);
     moveit::planning_interface::MoveGroupInterface::Plan plan;
-    const auto result = move_group_->plan(plan);
-    if (result != moveit::core::MoveItErrorCode::SUCCESS) {
-      RCLCPP_ERROR(get_logger(), "%s 规划失败（可能是不可达或碰撞）", label.c_str());
-      return false;
+    const auto planning = move_group_->plan(plan);
+    if (planning != moveit::core::MoveItErrorCode::SUCCESS) {
+      RCLCPP_ERROR(get_logger(), "%s 规划失败（MoveIt 码 %d；-6=TIMED_OUT，-1=PLANNING_FAILED）",
+        label.c_str(), planning.val);
+      return planning;
     }
     const auto execution = move_group_->execute(plan);
     if (execution != moveit::core::MoveItErrorCode::SUCCESS) {
-      RCLCPP_ERROR(get_logger(), "%s 执行失败", label.c_str());
-      return false;
+      RCLCPP_ERROR(get_logger(), "%s 执行失败（MoveIt 码 %d）", label.c_str(), execution.val);
+      return execution;
     }
-    return true;
+    return moveit::core::MoveItErrorCode::SUCCESS;
+  }
+
+  // MoveIt 错误码 -> 本工程的 error_code：超时单列，其余用调用方给的兜底码
+  static uint8_t MapErrorCode(int64_t moveit_code, uint8_t fallback)
+  {
+    if (moveit_code == moveit::core::MoveItErrorCode::TIMED_OUT) {
+      return GraspBox::Result::ERROR_TIMEOUT;
+    }
+    return fallback;
   }
 
   // 沿**工具自身 Z 轴**平移：负值 = 从目标往后退（夹爪的伸入方向就是工具 +Z）。
@@ -219,6 +277,32 @@ private:
     return shifted;
   }
 
+  // M7 第一步：接单前先离开"六轴全零"这个肘部奇异位形。
+  // 为什么放在这里而不是 initialize()：MoveGroupInterface 的规划/执行要在 executor 已在跑
+  // 的时候才安全（要收 TF 与关节状态回调），放到动作线程里最稳。
+  void GoToReadyPose(const std::shared_ptr<GoalHandleGraspBox> & goal_handle)
+  {
+    if (homed_ || !home_on_first_goal_) {
+      return;
+    }
+    homed_ = true;
+    ReportState(goal_handle, "HOME", 0.05F);
+    move_group_->setNamedTarget(home_state_);
+    moveit::planning_interface::MoveGroupInterface::Plan plan;
+    if (move_group_->plan(plan) != moveit::core::MoveItErrorCode::SUCCESS) {
+      // 走不过去不算致命：只是失去"离奇异"的好处，后面照常尝试抓取
+      RCLCPP_WARN(get_logger(), "准备姿态 %s 规划失败，直接从当前位形开始",
+        home_state_.c_str());
+      return;
+    }
+    if (move_group_->execute(plan) != moveit::core::MoveItErrorCode::SUCCESS) {
+      RCLCPP_WARN(get_logger(), "准备姿态 %s 执行失败，直接从当前位形开始",
+        home_state_.c_str());
+      return;
+    }
+    RCLCPP_INFO(get_logger(), "已到达准备姿态 %s（离开零位奇异位形）", home_state_.c_str());
+  }
+
   // ------------------------------------------------------------------ 主流程
   void Execute(const std::shared_ptr<GoalHandleGraspBox> goal_handle)
   {
@@ -228,6 +312,8 @@ private:
     result->attempts = 0;
     result->final_pose = goal->grasp_pose;
     result->error_code = GraspBox::Result::ERROR_NONE;
+
+    GoToReadyPose(goal_handle);
 
     // 安全兜底：目标位姿必须在 base_link 下（感知节点已保证，这里再挡一道）
     if (goal->grasp_pose.header.frame_id != "base_link") {
@@ -267,28 +353,43 @@ private:
       RCLCPP_INFO(get_logger(), "=== 第 %d/%d 次尝试 ===", attempt, max_attempts_);
 
       ReportState(goal_handle, "OPEN_GRIPPER", 0.1F);
-      PublishGripper(open_position_);
+      if (!CommandGripper(open_position_)) {
+        // 不 break：夹爪控制器偶发无响应（M7 实测过一次"3 s 零行程"而控制器进程正常），
+        // 用外层已有的重试去兜 —— 重试会重新张开/接近/闭合，等于把整条夹爪动作重做一遍。
+        result->error_code = GraspBox::Result::ERROR_HARDWARE;
+        result->message = "张开夹爪失败：命令未产生行程（夹爪控制器异常）";
+        continue;
+      }
 
       // 感知给的位姿是**箱子可见表面中心**。工具位姿 = 从该点沿接近方向退 tool_stand_off_，
       // 退到"掌板前端面刚好贴在箱子近端面外、指还探进去约 3 cm"的位置。
       const auto tool_pose = OffsetAlongTool(goal->grasp_pose, -tool_stand_off_);
       const auto pre_grasp = OffsetAlongTool(tool_pose, -approach_retreat_);
       ReportState(goal_handle, "PRE_GRASP", 0.25F);
-      if (!MoveTo(pre_grasp, "预抓取")) {
-        result->error_code = GraspBox::Result::ERROR_PLAN_FAILED;
+      const auto pre_grasp_result = MoveTo(pre_grasp, "预抓取");
+      if (pre_grasp_result != moveit::core::MoveItErrorCode::SUCCESS) {
+        result->error_code = MapErrorCode(pre_grasp_result.val,
+          GraspBox::Result::ERROR_PLAN_FAILED);
         result->message = "预抓取位姿不可达";
         continue;
       }
 
       ReportState(goal_handle, "APPROACH", 0.45F);
-      if (!MoveTo(tool_pose, "接近")) {
-        result->error_code = GraspBox::Result::ERROR_COLLISION_RISK;
+      const auto approach_result = MoveTo(tool_pose, "接近");
+      if (approach_result != moveit::core::MoveItErrorCode::SUCCESS) {
+        result->error_code = MapErrorCode(approach_result.val,
+          GraspBox::Result::ERROR_COLLISION_RISK);
         result->message = "接近过程规划失败（疑似碰撞风险）";
         continue;
       }
 
       ReportState(goal_handle, "CLOSE", 0.6F);
-      PublishGripper(closed_position_);
+      if (!CommandGripper(closed_position_)) {
+        // 同上：瞬时无响应交给外层重试，而不是立刻放弃整次抓取
+        result->error_code = GraspBox::Result::ERROR_HARDWARE;
+        result->message = "闭合夹爪失败：命令未产生行程（夹爪控制器瞬时无响应）";
+        continue;
+      }
 
       ReportState(goal_handle, "VERIFY_GRIP", 0.75F);
       // 判据用**净开口**而不是"命令减实测"：空夹时净开口应到 finger_open_gap_ - closed_position_，
@@ -311,7 +412,7 @@ private:
         result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
         result->message = "抓空：净开口到了空夹位置（多出 " + std::to_string(extra_gap) + " m）";
         RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
-        PublishGripper(open_position_);
+        CommandGripper(open_position_);
         continue;
       }
 
@@ -324,8 +425,10 @@ private:
       // "Invalid goal state" 且**不含碰撞信息**，极易误判成碰撞问题。
       const auto lifted = OffsetWorldZ(OffsetAlongTool(tool_pose, -lift_retreat_),
         lift_height_);
-      if (!MoveTo(lifted, "抬起")) {
-        result->error_code = GraspBox::Result::ERROR_PLAN_FAILED;
+      const auto lift_result = MoveTo(lifted, "抬起");
+      if (lift_result != moveit::core::MoveItErrorCode::SUCCESS) {
+        result->error_code = MapErrorCode(lift_result.val,
+          GraspBox::Result::ERROR_PLAN_FAILED);
         result->message = "抬起失败（货物可能过重或卡住）";
         continue;
       }
@@ -333,7 +436,7 @@ private:
       if (!goal->place_target.empty()) {
         // M6 只做到"抓起并抬离"；真正的工位放置由 M8 的 Task Manager 指定目标点后完成
         ReportState(goal_handle, "RELEASE_IN_PLACE", 0.95F);
-        PublishGripper(open_position_);
+        CommandGripper(open_position_);
       }
 
       result->success = true;
@@ -358,13 +461,19 @@ private:
   double tool_stand_off_{0.058};
   double approach_retreat_{0.10};
   double lift_height_{0.08};
-  double lift_retreat_{0.0};
+  double lift_retreat_{0.10};
+  std::string home_state_{"ready"};
+  bool home_on_first_goal_{true};
+  bool homed_{false};
   double grip_contact_threshold_{0.005};
   int max_attempts_{3};
   double velocity_scaling_{0.2};
   double acceleration_scaling_{0.2};
   double plan_timeout_s_{10.0};
   double settle_time_s_{0.8};
+  double gripper_timeout_s_{6.0};
+  double gripper_poll_s_{0.15};
+  double gripper_tolerance_{0.005};
 
   double finger_left_{0.0};
   double finger_right_{0.0};

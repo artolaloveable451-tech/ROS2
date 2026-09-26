@@ -18,6 +18,22 @@
     <chain base_link="arm_base_link" tip_link="tool0"/>
   </group>
 
+  <!-- 准备姿态（M7）：为什么必须有它 ——
+       机器人上电时六个关节全在零位，而**六轴全零 = 手臂完全竖直伸直 = 肘部奇异位形**
+       （j5=0 时腕部两轴共线）。KDL 数值求解在奇异位形附近不可靠，实测表现是
+       "首次预抓取规划失败、靠 max_attempts 重试才成功"，全量回归里出现过 attempts=2。
+       本姿态的取值原则：j5 远离 0（非奇异）、工具前伸到 x≈0.32 / z≈0.59（在抓取位姿附近，
+       逆解只需短距离移动，等于给规划器一个好种子）、且与相机（x 0.155~0.245, z 0.45）
+       和底盘都不干涉。抓取节点在第一次接到目标前先走到这里。 -->
+  <group_state name="ready" group="arm">
+    <joint name="arm_joint_1" value="0.0"/>
+    <joint name="arm_joint_2" value="0.2"/>
+    <joint name="arm_joint_3" value="1.2"/>
+    <joint name="arm_joint_4" value="0.0"/>
+    <joint name="arm_joint_5" value="-0.4"/>
+    <joint name="arm_joint_6" value="0.0"/>
+  </group_state>
+
   <group name="gripper">
     <joint name="gripper_left_joint"/>
     <joint name="gripper_right_joint"/>
