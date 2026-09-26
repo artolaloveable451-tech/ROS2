@@ -245,7 +245,12 @@ global_costmap:
       track_unknown_space: true
       plugins:
       - static_layer
-      - obstacle_layer
+      # 为什么全局地图**不挂 obstacle_layer**：M8 持箱送往工位时，周转箱就在机器人身前
+      # （机械臂把它举在扫描平面附近），obstacle_layer 会把箱子刻进**全局**代价地图，
+      # 于是"机器人所在处即障碍" —— 全局规划器连续报 "GridBased failed to create plan"，
+      # 任务卡在"送达点导航失败"。仓库布局是静态的，全局规划用静态层足够；
+      # 动态避障仍由 local_costmap 的 obstacle_layer 负责（那里同样能看到箱子，
+      # 但局部层只影响速度调整，不影响"能否规划出路径"）。
       - inflation_layer
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
