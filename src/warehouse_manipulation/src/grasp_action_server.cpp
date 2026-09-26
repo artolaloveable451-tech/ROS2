@@ -31,6 +31,7 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 
 #include "warehouse_msgs/action/grasp_box.hpp"
+#include "warehouse_msgs/srv/detect_object.hpp"
 
 namespace warehouse_manipulation
 {
@@ -64,6 +65,11 @@ public:
     // M7：接单前先走到非奇点的准备姿态（SRDF group_state），消除零位奇异导致的首次规划失败
     home_state_ = declare_parameter("home_state", std::string("ready"));
     home_on_first_goal_ = declare_parameter("home_on_first_goal", true);
+    // M7：失败后重试前先重新问感知（视觉重定位）
+    relocalize_on_retry_ = declare_parameter("relocalize_on_retry", true);
+    relocalize_timeout_s_ = declare_parameter("relocalize_timeout_s", 3.0);
+    target_class_ = declare_parameter("target_class", std::string("blue_tote"));
+    min_confidence_ = declare_parameter("min_confidence", 0.5);
     grip_contact_threshold_ = declare_parameter("grip_contact_threshold", 0.005);
     max_attempts_ = declare_parameter("max_attempts", 3);
     velocity_scaling_ = declare_parameter("velocity_scaling", 0.2);
@@ -79,6 +85,9 @@ public:
     joint_state_subscription_ = create_subscription<sensor_msgs::msg::JointState>(
       "/joint_states", 10,
       std::bind(&GraspActionServer::OnJointState, this, std::placeholders::_1));
+    // M7 视觉重定位用的服务客户端（抓取前/重试前"要一次准结果"）
+    detection_client_ = create_client<warehouse_msgs::srv::DetectObject>(
+      "/perception/detect_object");
 
     action_server_ = rclcpp_action::create_server<GraspBox>(
       this, "grasp_box",
@@ -277,6 +286,55 @@ private:
     return fallback;
   }
 
+  // M7 视觉重定位：失败后重新向感知要一次目标位姿（/perception/detect_object 服务），
+  // 而不是拿着同一个可能已经过时/测偏的位姿反复重试 —— 抓空与打滑的常见原因就是
+  // 目标已移动或首次测量有偏差。
+  // 用 future.wait_for 而不是 spin_until_future_complete：本节点跑在 MultiThreadedExecutor 上，
+  // 执行器线程会处理响应回调，这里只需等结果；嵌套 spin 反而容易死锁。
+  bool Relocalize(geometry_msgs::msg::PoseStamped & target)
+  {
+    if (!detection_client_->service_is_ready() &&
+      !detection_client_->wait_for_service(
+        std::chrono::duration<double>(relocalize_timeout_s_)))
+    {
+      RCLCPP_WARN(get_logger(), "视觉重定位跳过：/perception/detect_object 不可用");
+      return false;
+    }
+    auto request = std::make_shared<warehouse_msgs::srv::DetectObject::Request>();
+    request->target_class = target_class_;
+    request->return_all = false;
+    request->min_confidence = static_cast<float>(min_confidence_);
+    auto future = detection_client_->async_send_request(request);
+    if (future.wait_for(std::chrono::duration<double>(relocalize_timeout_s_)) !=
+      std::future_status::ready)
+    {
+      RCLCPP_WARN(get_logger(), "视觉重定位超时（%.1f s）", relocalize_timeout_s_);
+      return false;
+    }
+    const auto response = future.get();
+    if (!response || !response->found || response->detections.empty()) {
+      RCLCPP_WARN(get_logger(), "视觉重定位未找到目标（%s），沿用原位姿",
+        response ? response->message.c_str() : "无响应");
+      return false;
+    }
+    const auto & fresh = response->detections.front().pose;
+    if (fresh.header.frame_id != "base_link") {
+      RCLCPP_WARN(get_logger(), "视觉重定位返回的坐标系不是 base_link（%s），忽略",
+        fresh.header.frame_id.c_str());
+      return false;
+    }
+    const double dx = fresh.pose.position.x - target.pose.position.x;
+    const double dy = fresh.pose.position.y - target.pose.position.y;
+    const double dz = fresh.pose.position.z - target.pose.position.z;
+    RCLCPP_INFO(get_logger(),
+      "视觉重定位：(%+.3f, %+.3f, %+.3f) -> (%+.3f, %+.3f, %+.3f)，位移 %.4f m（耗时 %.1f ms）",
+      target.pose.position.x, target.pose.position.y, target.pose.position.z,
+      fresh.pose.position.x, fresh.pose.position.y, fresh.pose.position.z,
+      std::sqrt(dx * dx + dy * dy + dz * dz), static_cast<double>(response->elapsed_ms));
+    target = fresh;
+    return true;
+  }
+
   // 沿**工具自身 Z 轴**平移：负值 = 从目标往后退（夹爪的伸入方向就是工具 +Z）。
   // 旧实现只会沿世界 +Z 抬高，而本任务的抓取姿态是水平伸入，于是"预抓取点"落在
   // 箱子正上方、最终点正好落在箱子内部 —— 规划器报 "Invalid goal state"。
@@ -369,6 +427,8 @@ private:
       return;
     }
 
+    auto target_pose = goal->grasp_pose;
+
     for (int attempt = 1; attempt <= max_attempts_; ++attempt) {
       result->attempts = attempt;
       if (goal_handle->is_canceling()) {
@@ -378,6 +438,13 @@ private:
         return;
       }
       RCLCPP_INFO(get_logger(), "=== 第 %d/%d 次尝试 ===", attempt, max_attempts_);
+
+      // M7 视觉重定位：第 2 次起先重新问一次感知，而不是拿着同一个可能已过时/测偏的
+      // 位姿反复硬碰。抓空与打滑的常见原因就是目标已移动或首次测量有偏差。
+      if (attempt > 1 && relocalize_on_retry_) {
+        ReportState(goal_handle, "RE_LOCALIZE", 0.15F);
+        Relocalize(target_pose);
+      }
 
       ReportState(goal_handle, "OPEN_GRIPPER", 0.1F);
       if (!CommandGripper(open_position_)) {
@@ -390,7 +457,7 @@ private:
 
       // 感知给的位姿是**箱子可见表面中心**。工具位姿 = 从该点沿接近方向退 tool_stand_off_，
       // 退到"掌板前端面刚好贴在箱子近端面外、指还探进去约 3 cm"的位置。
-      const auto tool_pose = OffsetAlongTool(goal->grasp_pose, -tool_stand_off_);
+      const auto tool_pose = OffsetAlongTool(target_pose, -tool_stand_off_);
       const auto pre_grasp = OffsetAlongTool(tool_pose, -approach_retreat_);
       ReportState(goal_handle, "PRE_GRASP", 0.25F);
       const auto pre_grasp_result = MoveTo(pre_grasp, "预抓取");
@@ -512,6 +579,11 @@ private:
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr gripper_publisher_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_subscription_;
   rclcpp_action::Server<GraspBox>::SharedPtr action_server_;
+  rclcpp::Client<warehouse_msgs::srv::DetectObject>::SharedPtr detection_client_;
+  bool relocalize_on_retry_{true};
+  double relocalize_timeout_s_{3.0};
+  std::string target_class_{"blue_tote"};
+  double min_confidence_{0.5};
 };
 
 }  // namespace warehouse_manipulation
