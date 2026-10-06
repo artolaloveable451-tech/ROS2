@@ -136,8 +136,10 @@ private:
       return rclcpp_action::GoalResponse::REJECT;
     }
     if (move_group_ == nullptr) {
-      RCLCPP_WARN(get_logger(), "拒绝目标：规划组尚未初始化");
-      return rclcpp_action::GoalResponse::REJECT;
+      // 这里**不再**拒绝：MoveGroupInterface 的构造要等 TF 与规划场景就绪，而调用方
+      // （冒烟脚本 / 任务管理器）可能在服务刚出现在图里就发目标 —— M6 全量验收实测
+      // 因此报"抓取目标被拒绝"导致整级 FAIL。改为接受目标，在 Execute 里等初始化完成。
+      RCLCPP_WARN(get_logger(), "目标到达时规划组尚未就绪，先接受，执行前会等待初始化");
     }
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
   }
@@ -505,6 +507,19 @@ private:
       result->message = "已张开夹爪（放置完成）";
       ReportState(goal_handle, "DONE", 1.0F);
       goal_handle->succeed(result);
+      return;
+    }
+
+    // 等 MoveGroupInterface 构造完成（最多 30 s）。构造要等 TF 与规划场景就绪，而调用方
+    // 可能在服务刚出现时就发目标 —— M6 全量验收实测因"规划组尚未初始化"被拒过一次。
+    for (int waited = 0; waited < 300 && rclcpp::ok() && move_group_ == nullptr; ++waited) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (move_group_ == nullptr) {
+      result->error_code = GraspBox::Result::ERROR_HARDWARE;
+      result->message = "规划组 30 s 内仍未初始化（MoveIt 未就绪）";
+      RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
+      goal_handle->abort(result);
       return;
     }
 
