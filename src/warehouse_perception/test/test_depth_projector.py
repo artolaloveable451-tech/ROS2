@@ -78,23 +78,35 @@ def test_apply_transform_rotation_then_translation():
     assert point == pytest.approx(np.array([0.0, 1.0, 0.1]), abs=1e-9)
 
 
-def test_grasp_orientation_points_the_tool_z_axis_at_the_target():
-    """The tool Z axis must point horizontally at the target, not straight up."""
-    rotation = quaternion_to_rotation(*grasp_orientation(np.array([2.0, 0.0, 0.5])))
+def test_grasp_orientation_keeps_tool_z_on_the_vehicle_forward_axis():
+    """
+    Tool Z stays on the vehicle's +X even when the target sits off-axis.
+
+    2026-10-14（M8 20261014-233228）改的语义：姿态不再"指向目标点"。指向目标点会让指爪平面
+    跟着箱子偏航一起拧（偏 0.053 m 就是 6.4°），斜着合拢时两指先碰箱子的棱，夹持力掉到 0.039
+    且把箱子推走 82 mm。目标点的横向偏移由机械臂 IK 平移补，姿态保持与车体对齐即可。
+    """
+    rotation = quaternion_to_rotation(*grasp_orientation(np.array([2.0, 0.8, 0.5])))
     assert rotation[:, 2] == pytest.approx(np.array([1.0, 0.0, 0.0]), abs=1e-9)
 
 
 def test_grasp_orientation_keeps_palm_vertical_and_fingers_horizontal():
-    """X axis points down: pointing up needs 180 deg, which exceeds arm_joint_6."""
+    """
+    X axis points down: pointing up needs 180 deg, which exceeds arm_joint_6.
+
+    两指张开方向（Y 轴）必须落在车体横向（+Y），这样指面正对箱子的 0.30 m 侧面。
+    """
     rotation = quaternion_to_rotation(*grasp_orientation(np.array([1.5, 1.5, 0.3])))
-    assert rotation[:, 2] == pytest.approx(np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0), abs=1e-9)
+    assert rotation[:, 1] == pytest.approx(np.array([0.0, 1.0, 0.0]), abs=1e-9)
     assert rotation[:, 0] == pytest.approx(np.array([0.0, 0.0, -1.0]), abs=1e-9)
     assert rotation[2, 1] == pytest.approx(0.0, abs=1e-9)
 
 
-def test_grasp_orientation_falls_back_on_degenerate_target():
-    """A target straight above the base has no horizontal approach; use identity."""
-    assert grasp_orientation(np.array([0.0, 0.0, 1.0])) == pytest.approx((0.0, 0.0, 0.0, 1.0))
+def test_grasp_orientation_ignores_the_target_direction():
+    """Target straight ahead and target far to the side give the same orientation."""
+    straight = grasp_orientation(np.array([0.5, 0.0, 0.3]))
+    sideways = grasp_orientation(np.array([0.5, 0.4, 0.3]))
+    assert straight == pytest.approx(sideways)
 
 
 def test_depth_scale_depends_on_encoding():

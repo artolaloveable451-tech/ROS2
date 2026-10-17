@@ -58,6 +58,8 @@ setsid ros2 launch warehouse_bringup bringup.launch.py \
   start_gazebo:=true start_perception:=false use_sim_time:=true gazebo_headless:=true \
   spawn_x:=0.0 spawn_y:=0.0 spawn_yaw:=0.0 > /tmp/motion_sim.log 2>&1 &
 SIM_PID=$!
+# 控制器门读这份日志（spawner 的 "Configured and activated" 是硬事实），不走 ros2 CLI。
+export CONTROLLER_LOG=/tmp/motion_sim.log
 if ! wait_for_controllers 90; then
   say "FAIL  控制器未就绪"; report_controllers; kill -INT -"$SIM_PID" 2>/dev/null; exit 1
 fi

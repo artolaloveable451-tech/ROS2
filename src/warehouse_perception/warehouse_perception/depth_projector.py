@@ -121,16 +121,21 @@ def grasp_orientation(point_base: np.ndarray) -> tuple:
        所以 X 轴取**世界竖直向下**。
 
     正确做法是按工具坐标系定义构造姿态：
-      Z 轴 = 从基座指向目标的**水平接近方向**（手指沿 +Z 伸出，所以 Z 就是伸入方向）；
+      Z 轴 = 车体正前方（手指沿 +Z 伸出，所以 Z 就是伸入方向）；
       X 轴 = 世界竖直向下（掌板是 X-Y 平面上的板，X 竖直则掌板成一面竖墙正对箱子）；
       Y 轴 = Z x X，即两指张开的方向，水平且与接近方向垂直。
+
+    2026-10-14（M8 第五轮 20261014-233228 实证）**再加一条：Z 轴取车体正前方，不取"指向目标点"**。
+      旧实现 approach = normalize((x, y, 0)) 让工具指向箱子，于是"箱子偏在心轴外 0.053 m"就把
+      指爪平面相对箱侧面拧了 atan(0.053/0.47)=6.4°；斜着合拢时两指先碰箱子的**棱**而不是面，
+      夹持力只有 0.039（阈值 0.05）判为"只贴住未夹紧"，还把箱子推走 82 mm。
+      抓取点的**位置**由机械臂 IK 平移补上（感知给的就是 base_link 下的三维点），姿态不该跟着斜：
+      车体已被 ALIGNING 摆正到与货架平行（残差 ≤2.9°），所以"车体正前方"就是"正对箱面"。
+      改后斜角只剩摆正残差，0.30×0.20 的对角投影 0.310 m，对 0.38 m 全开开口余量 35 mm/边，
+      且两指面正对箱侧面接触（20261014-233228 那轮的 6.4° 斜置还额外逼着开口要 0.320 m）。
     """
-    point = np.asarray(point_base, dtype=np.float64)
-    approach = np.array([point[0], point[1], 0.0], dtype=np.float64)
-    norm = float(np.linalg.norm(approach))
-    if norm < 1e-9:
-        return 0.0, 0.0, 0.0, 1.0
-    approach = approach / norm
+    del point_base  # 姿态与目标点无关（位置由 IK 负责）；形参保留是为了不动调用方
+    approach = np.array([1.0, 0.0, 0.0], dtype=np.float64)
 
     x_axis = np.array([0.0, 0.0, -1.0], dtype=np.float64)
     y_axis = np.cross(approach, x_axis)

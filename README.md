@@ -112,9 +112,9 @@ ros2 launch warehouse_imu imu.launch.py port:=/dev/ttyUSB0 baudrate:=115200
 
 ## 里程碑
 
-详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M0–M7 完成**，**M8 全链路收尾中**。
+详见 [`docs/milestones.md`](docs/milestones.md)。当前进度：**M0–M8 全部完成并通过端到端验收**。
 交接与评审入口见 [`docs/handover.md`](docs/handover.md)：可复现的验收命令、诊断工具表、已知限制、
-M8 的具体入口，以及四个等你拍板的开放项。
+M7/M8 的验收判据，以及四个等你拍板的开放项。
 限速已实测：导航全程 396 条采样，峰值 **0.500 m/s**，符合 PDF §4 的 0.5 m/s 要求。
 抓取已实测：周转箱被**真实抬离台面 0.079 m**（世界 z 0.375 → 0.454），不是"动作自报成功"。
 
@@ -202,7 +202,7 @@ M6 证据（**最终，单一全级别回归文件**）：`evidence/regression-2
 | 瞬时故障交给外层重试（而非立即放弃） | 完成 | 失败时 `continue` 走下一次尝试，保留 `attempts` 对账 |
 | **失败后重试前视觉重定位** | 完成（**已端到端验证**） | 状态机轨迹出现 `RE_LOCALIZE` 且救回失败：`attempts=2`，第 2 次成功抬起 0.074 m。选候选时取"离当前目标最近"的一个并限制最大位移 —— 否则会被货架上的另一个蓝箱骗走（实测踩过：目标从 (0.47,0,0.31) 被换成 (0.90,-0.14,0.72)，预抓取规划随即 ABORT） |
 | 故障注入工具 | 完成 | `tools/fault_probe.py`（按期望错误码判定）+ `tools/wsl_fault_smoke.sh`（三场景、每场景独立起栈） |
-| 验收前提条件硬门槛 | 完成 | `tools/lib_ros_checks.sh`：发栈前 `ensure_no_stale_sim`（清残留并等真清零）、起栈后 `wait_for_controllers` + `joint_states_alive`；不满足就判"本轮无效"而不是继续跑出假结论 |
+| 验收前提条件硬门槛 | 完成 | `tools/lib_ros_checks.sh`：发栈前 `ensure_no_stale_sim`（清残留并等真清零）、起栈后 `wait_for_controllers` + `joint_states_alive`；不满足就判"本轮无效"而不是继续跑出假结论。**控制器门读 bringup 日志**（spawner 的 `Configured and activated`，路径由脚本导出为 `CONTROLLER_LOG`），不再依赖会坏、还会卡死的 ros2 daemon |
 | **力矩反馈判打滑** | 完成（信号已实测，判据已接入） | 指关节导出 `effort` 状态接口 → `/joint_states` 带上出力；服务端归一化后填 `feedback.grip_effort`。**实测出力链**：空载 `0.00 N` → 夹住周转箱 `65.44 N` → 抬升后维持 `59.98 N`（本轮抬升 0.080 m = 命令值，迄今最好）。判据两条：夹紧时出力低于 `min_grip_effort_ratio`（只贴住未夹紧）、抬升后出力掉到夹紧时的 `slip_effort_drop_ratio` 以下（打滑） |
 | `/joint_states` 连续性探针 | 完成 | `tools/joint_state_watch.py`（逐帧统计断流与缺关节） |
 
@@ -216,13 +216,20 @@ M6 证据（**最终，单一全级别回归文件**）：`evidence/regression-2
 - 机械臂的抬起动作只在较窄的站距/方位区间内可行（≈0.47 m 站距可行，挪近到 0.41 m 后抬起
   规划必失败）——偏移超出该区间时正确行为就是安全失败，脚本按"恢复**或**安全失败"判定。
 
-**未解决的平台缺陷（如实记录，已有量化证据）**：
+**曾长期被当作"平台缺陷"、最后被数据推翻的两件事**（保留过程，避免重走）：
 
-1. **`/joint_states` 周期性断流**（`tools/joint_state_watch.py` 实测）：一次 150 s 的抓取会话里
-   10781 帧、平均 71.9 Hz，但 **>100 ms 的空档 415 次**（早期每 0.33 s 停一次），
-   **最长间隔 2.55 s**；期间两指关节从不缺失（12 关节恒定），所以是**断流而不是丢帧**。
-   ros2_control 的更新循环若停摆，夹爪命令的施加也会跟着停 —— 与"夹爪偶发零行程"的现象一致。
-   把夹爪闭环窗口从 6 s 放大到 15 s **并未解决**（只是把失败耗时拉长）。
+1. **`/joint_states` 周期性断流** —— 现象真实（`tools/joint_state_watch.py`：一次 150 s 会话
+   10781 帧、平均 71.9 Hz，`>100 ms` 空档 415 次，最长 2.55 s，期间 12 个关节从不缺失），
+   但**归因是错的**。真实订阅者对照实验（`health_check` 的 `/joint_states` 统计）：
+
+   | 场景 | 频率 | `>100 ms` 空档 |
+   | --- | --- | --- |
+   | 空闲 30/40 s | 62.7 / 67.8 Hz | 27 / 38 次（间隔约 140 ms，最长 145~151 ms） |
+   | 底盘持续旋转 40 s | **78.0 Hz** | **0** |
+   | 机械臂轨迹执行 30 s（`tools/arm_wiggle.py` 摇 j1） | **77.7 Hz** | **0** |
+
+   即**断流只发生在空闲期**：一有运动（底盘或机械臂）就满速无空档。它是仿真侧的空闲行为，
+   与"夹爪偶发零行程"**无关** —— 原先"断流会让闭合命令停摆"的因果链已被撤回。
 2. ~~栈在负载下不保证起得来~~ **已更正：这条结论是错的**。真正原因是**我自己的脚本留下了
    残留仿真**：一个 pid 5305 的旧 `ign gazebo` 还在跑，新 spawner 于是连到**旧**
    controller_manager，报 `Controller 'gripper_controller' can not be configured from
@@ -231,14 +238,14 @@ M6 证据（**最终，单一全级别回归文件**）：`evidence/regression-2
    顺带说明：**加门槛这件事本身救了我一次** —— 门槛先把"半起栈"挡在门外，
    否则我还会继续把无效实验当成容错缺陷去追。
 
-影响：夹爪仍会**间歇**以 `ERROR_HARDWARE=8` 受控失败（有明确原因、不崩不挂）。
-**下一步**：在门槛保证的前提下，用 `joint_state_watch.py` 重做空闲/运动对照，定位断流来自
-物理步进还是控制器循环；之后再补 M7 最后一项（力矩/宽度反馈判打滑）。
+**这两条撤回之后，"夹爪偶发零行程"的真实余量在哪**：夹爪链路本身经两组对照都是
+**10/10 成功**（最小栈、满载栈各 10 次往复），残余风险是 M6/M7 记录的**抓取几何余量薄**
+（手指 ±0.18 m vs 箱宽 0.30 m，单侧仅 2~3 cm，偶发斜撞顶角）—— 见下文"已知限制"。
 
-## M8 全链路（收尾中，PDF §9）
+## M8 全链路（已完成，PDF §9）
 
 **已联通**：`/wms/submit_task` 服务受理 → 有界队列 → 状态机
-（`IDLE→NAV_TO_PICK→SEARCHING→ALIGNING→GRASPING→NAV_TO_PLACE→RELEASING→DONE`）→
+（`NAV_TO_SHELF→ALIGNING→GRASPING→NAV_TO_STATION→PLACING→DONE`）→
 `/task_manager/state`；视觉伺服微调 + TF 到位判据；M7 的容错在链路内复用。
 
 **卡点与根因（M8 阶段最有价值的一次定位）**：任务在 `SEARCHING` 卡死 ——
@@ -268,7 +275,9 @@ AMCL 报位姿 yaw **−80.7°**，Gazebo 真值 yaw **0.0°**。不是定位算
    `grasp.launch.py` 只在 M6/M7 的验收脚本里单独起；M8 一路跑到 `GRASPING` 才报
    `/grasp_box 不可用`。已把 `grasp.launch.py` 接进 `start_moveit` 分支，并同步接线契约测试。
    顺带修掉一个**假阳性验收门槛**：`ros2 action list` 会把"只有客户端"的 action 也列出来，
-   门槛据此打印了 PASS；现在改查 `ros2 action info /grasp_box` 的 `Action servers: [1-9]`。
+   门槛据此打印了 PASS；后来改查 `ros2 action info /grasp_box` 的 `Action servers: [1-9]`，
+   但那又踩了**假阴性**（ros2 daemon 坏掉时明明在线也报 FAIL，见下面第二轮），
+   最终改为 `tools/endpoint_check.py`：只走 DDS 图与 `ActionClient.wait_for_server`。
 
 4. **抓取目标高度被污染 +0.20 m（rclpy 引用共享陷阱，M8 卡点的真根因）**：感知节点给 RViz
    文字标签抬高时写了 `label.pose = message.pose.pose` 再 `label.pose.position.z += 0.2` ——
@@ -318,8 +327,34 @@ AMCL 报位姿 yaw **−80.7°**，Gazebo 真值 yaw **0.0°**。不是定位算
     机械臂举在车体正前方（约 0.4~0.5 m）——**载荷进入扫描**，AMCL 把它当静态障碍做匹配，
     位姿估计随之漂移；一旦漂进障碍格，全局规划对该位姿就"无解"，局部层也会报
     `Collision Ahead`。标准解法是**载货期过滤激光前向扇区**（或用过滤后的 scan 喂 AMCL 与
-    代价地图）。这一步尚未实现，是 M8 最后一个卡点（其前一步"抓完先倒车 0.35 m 脱离货架
-    膨胀区"已实测执行 ✓）。
+    代价地图）。**已实现**：`laser_min_range` 0.60 → **0.85**（箱心约在车前 0.57 m、远侧面
+    约 0.72 m，必须整个挡在门限外），并摘掉全局代价地图的 `obstacle_layer`
+    （只留 `static_layer` + `inflation_layer`），避免"机器人所在处即障碍"。
+    其前一步"抓完先倒车 0.35 m 脱离货架膨胀区"已实测执行 ✓。
+
+11. **最后一公里：三个缺陷让"看起来很成功"的一轮其实是假的（用 Gazebo 真值抓出来的）**。
+    带界面的完整演示跑完时全绿：六步走到 `DONE`、抓取开口 0.3054、出力 62.6 N、松手开口
+    0.3402。但 `ign model --model tote_picking --pose` 一查真值：箱子在 **(3.278, 2.196,
+    0.100)**、**RPY roll=1.5708（侧翻）** —— 它躺在台前的地上；同一时刻 `packing_station`
+    真值 **(1.6, 2.2)**、台面 z **0.78**，而配置里的工位点写的是 `(1.6, 1.0)`。三个缺陷：
+
+    | 缺陷 | 现象 | 修法 |
+    | --- | --- | --- |
+    | 工位点与台子几何不符 | 机器人在离台 0.85 m 处就松手，而臂前伸只有 0.60 m | 台面 0.75 → **0.32 m**（按 0.68 m 臂展反推；x/y 尺寸不变，所以已建好的 SLAM 地图仍有效）；站距定 0.50 m，即 `packing_station,1.6,1.35` |
+    | `release_only` 只开夹爪 | 箱子从持箱高度自由落体，掉地侧翻 | 改成真伸臂：`PLACE_TRANSIT`（抬到台面上方）→ `PLACE_LOWER`（下放到落点）→ 开夹爪 → 沿工具轴撤离；落点由 `place_forward_`(**0.48**)/`place_lateral_`(0)/`place_tool_z_`(**0.35**)/抬升 `place_transit_lift_`(0.04) 给出，朝向沿用抓取时的载箱位姿 |
+    | 验收判据只看位移 | 掉在地上位移 1.8 m，照样 PASS | 物证扩到三条：搬走（位移）/ 落在台面且未侧翻（真值 xyz + 立正度）/ AMCL 与真值误差 < 0.5 m |
+
+    > **教训**：整条链的自报成功（状态机 DONE + `success=True` + 开口与出力都正常）**不足以**
+    > 证明箱子到了该到的地方。判据必须能被独立真值证伪，否则它只是在复述代码的自信。
+
+**第二轮复验（修完上面三条后重跑）又抓出三处**，数字与推导见 `docs/milestones.md` 的同名小节：
+
+| 缺陷 | 实测证据 | 修法 |
+| --- | --- | --- |
+| **放置落点 0.60 m 超出臂展** | `PLACE_TRANSIT` 规划失败 → `error_code=6`（错误码机制本身正确）；纯数学 IK 在 0.60 m 处误差 **105.6 mm** | `tools/place_reach_probe.py` 扫 (x,z) 网格：**x=0.48 在任何高度误差都是 0.0 mm**（0.50 在 z=0.35 已 5.1 mm、0.52 起 20 mm+）→ 取 0.48 / z 0.35 / 只抬 4 cm。硬约束：落点所需前伸恒为 `robot_radius 0.40 + 箱半深 0.10 = 0.50 m` |
+| **持箱行驶段定位漂移 1.8 m** | 同一份日志：取货点 AMCL 误差 **0.083 m**、送达点 **1.799 m**；`generate_map.py` 的 `SHELVES`/`PACKING_STATION` 与世界同值 → 不是地图错，是**轮速积分的偏航错**（转向靠四轮侧向擦地）+ AMCL `recovery_alpha_fast/slow = 0.0` 关掉了自救 | 底盘偏航角速度改取陀螺仪 `/imu/data_raw`（`use_imu_yaw`，超时退回轮速；仿真 IMU 零均值无偏、stddev 0.002）；`recovery_alpha_fast/slow` 恢复 **0.1/0.001**。实测纯旋转 odom yaw 与真值差 **0.2°**（修复前约 26°）、前进+旋转差 **0.1°** |
+| **验收门槛假阴性** | `ros2 action info /grasp_box` 因 ros2 daemon 坏掉报 FAIL，而抓取动作服务器**其实在线**（后面抓取成功） | 新增 `tools/endpoint_check.py`（DDS 图 + `ActionClient.wait_for_server`，不经 daemon），三条前提全部改用它 |
+| **控制器门假失败（同一根因的第二处）** | 2026-10-07T13:52 复验：bringup 日志里四个控制器 13:52:36 全部 `Configured and activated`，而 `wait_for_controllers` 调的 `ros2 control list_controllers` 因 daemon 坏掉**每次都直接报错**（`xmlrpc.client.Fault: <class 'RuntimeError'>: !rclpy.ok()`），门在 90 s 后判"未全部 active —— 本轮实验无效"，整轮验收作废；同一状态下 `ros2 topic echo` 也全报错，`tf2_echo` 让"本地化就绪"白等 8 分钟 | 门改为读 bringup 日志里四个 spawner 的成功行（`grep -aE "Configured and activated.*<名字>"`，`CONTROLLER_LOG` 由各验收脚本导出），CLI 只作无日志时的退化路径并加 `timeout -k`；起栈前 `ros2 daemon stop/start` 一次，本地化就绪的探测从 60 轮减到 20 轮 |
 
 **诚实限制**：各向同性摩擦下**侧移（`linear.y`）在仿真里不可行**（实测伴随 −68° 寄生偏航）。
 Nav2 的 DWB 是差速模型（`max_vel_y: 0.0`）从不下发侧移，故不阻断链路；
@@ -371,6 +406,10 @@ Nav2 的 DWB 是差速模型（`max_vel_y: 0.0`）从不下发侧移，故不阻
 > 是哪个关节卡住"，比反复起仿真发服务快两个数量级。M6 后半段的定位基本靠它。
 > 夹爪的静态特性用 `tools/gripper_check.py` 量（命令 vs 实际行程），
 > 抓取位姿的"为什么非法"用 `tools/ik_probe.py` 问 MoveIt（它会点名碰撞连杆对）。
+> **放置落点能前伸多远**用 `tools/place_reach_probe.py` 扫 (x, z) 网格并打印位置误差 mm
+> （M8 第二轮靠它把 `place_forward_` 从 0.60 改成 0.48）；
+> 判"服务/动作的**服务端**在不在线"用 `tools/endpoint_check.py`（只走 DDS 图 +
+> `ActionClient.wait_for_server`，不经 ros2 daemon —— 那个 daemon 会坏并给假阴性）。
 
 > **仿真运行的两个环境陷阱（都已修好并写进 launch 注释，勿回退）**
 > 1. `--headless-rendering` 在 WSL2 + OGRE2 下会让 Gazebo **abort**；改用 `-s`（server-only）

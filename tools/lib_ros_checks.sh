@@ -39,17 +39,67 @@ ensure_no_stale_sim() {
   return 0
 }
 
+# 四个受控控制器，缺一不可（少了夹爪就"零行程"、少了轮子车就不动）。
+CONTROLLER_NAMES=(
+  joint_state_broadcaster gripper_controller arm_controller wheel_velocity_controller
+)
+
+# 数一数 bringup 日志里几个 spawner 报过 "Configured and activated <名字>"。
+# 只认这一行：spawner 打印它，就说明 controller_manager 真的把控制器切到了 active。
+# 这是硬事实，比任何 CLI 查询都可靠；名字前面还夹着 ANSI 颜色码，所以用 .* 跨过去。
+controller_log_hits() {
+  local log_file="$1"
+  local hits=0
+  local name
+  if [ ! -f "$log_file" ]; then
+    echo 0
+    return
+  fi
+  for name in "${CONTROLLER_NAMES[@]}"; do
+    if grep -aqE "Configured and activated.*${name}" "$log_file" 2>/dev/null; then
+      hits=$((hits + 1))
+    fi
+  done
+  echo "$hits"
+}
+
 # 等待四个控制器全部 active。返回 0 = 就绪。
-# 注意 `ros2 control list_controllers` 的输出带 ANSI 颜色码，所以用 `名字.*active` 匹配。
+#
+# 判定**优先读 bringup 日志**，而不是 `ros2 control list_controllers`：
+#   1) CLI 依赖 ros2 daemon，本机 daemon 会坏（xmlrpc Fault: RuntimeError: !rclpy.ok()），
+#      于是门报"控制器没就绪"，可日志里四个全都 active —— 一次纯粹的假失败；
+#   2) 2026-10-07T13:52 那次更糟：四个控制器 13:52:36 全部激活，CLI 却卡死十几分钟，
+#      门在 90s 后判"未全部 active"，整轮 M8 验收直接作废。
+# 用法：wait_for_controllers <timeout_s> [bringup_log]；日志也可由环境变量 CONTROLLER_LOG 给。
+# 两处都没给日志时才退化到 CLI（带 timeout 兜底，并声明它可能给假失败）。
 wait_for_controllers() {
   local timeout_s="${1:-90}"
+  local log_file="${2:-${CONTROLLER_LOG:-}}"
   local deadline
   local last_states=""
   local attempts=0
+  local hits=0
+  if [ -n "$log_file" ]; then
+    deadline=$(( $(date +%s) + timeout_s ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      attempts=$((attempts + 1))
+      hits=$(controller_log_hits "$log_file")
+      if [ "$hits" -eq 4 ]; then
+        return 0
+      fi
+      sleep 2
+    done
+    echo "wait_for_controllers 失败: 日志判定 ${attempts} 次、共 ${timeout_s}s" >&2
+    echo "  ${log_file} 里只有 ${hits}/4 个控制器报过 Configured and activated" >&2
+    grep -aE 'Configured and activated|Failed to (configure|activate)' "$log_file" 2>/dev/null \
+      | sed 's/\x1b\[[0-9;]*m//g' | tail -6 >&2
+    return 1
+  fi
+  echo "wait_for_controllers: 未提供 bringup 日志，退化到 ros2 CLI（daemon 坏掉时会假失败）" >&2
   deadline=$(( $(date +%s) + timeout_s ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     attempts=$((attempts + 1))
-    last_states=$(timeout 10 ros2 control list_controllers 2>&1)
+    last_states=$(timeout -k 3 10 ros2 control list_controllers 2>&1)
     if echo "$last_states" | grep -qE 'joint_state_broadcaster.*active' \
        && echo "$last_states" | grep -qE 'gripper_controller.*active' \
        && echo "$last_states" | grep -qE 'arm_controller.*active' \
@@ -58,16 +108,20 @@ wait_for_controllers() {
     fi
     sleep 2
   done
-  # 失败时把**门看到的原始输出**留下来：否则只能靠猜（本轮就吃过这个亏 ——
-  # 控制器日志显示四个全部 active，门却说没就绪，而失败分支没打印它看到了什么）。
   echo "wait_for_controllers 失败: 探测 ${attempts} 次、共 ${timeout_s}s；最后一次输出如下" >&2
   echo "$last_states" | sed 's/\x1b\[[0-9;]*m//g' >&2
   return 1
 }
 
-# 打印控制器状态（失败时用于留证）
+# 打印控制器状态（失败时用于留证）。优先从 bringup 日志里取，避免 CLI 卡死。
 report_controllers() {
-  timeout 10 ros2 control list_controllers 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | head -8
+  local log_file="${1:-${CONTROLLER_LOG:-}}"
+  if [ -n "$log_file" ] && [ -f "$log_file" ]; then
+    grep -aE 'Configured and activated|Failed to (configure|activate)' "$log_file" 2>/dev/null \
+      | sed 's/\x1b\[[0-9;]*m//g' | tail -8
+    return 0
+  fi
+  timeout -k 3 10 ros2 control list_controllers 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | head -8
 }
 
 # /joint_states 是否在流动（**真实订阅者**侧统计，不用 ros2 topic hz —— 本机会假阴性）

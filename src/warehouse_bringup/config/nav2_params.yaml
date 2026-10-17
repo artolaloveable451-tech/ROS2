@@ -21,7 +21,13 @@ amcl:
     # 与实际传感器一致：gpu_lidar 的量程是 0.12~12.0 m，写 100 会让 AMCL 期待比传感器
     # 能给出的更远的回波，影响似然场打分
     laser_max_range: 12.0
-    laser_min_range: 0.60
+    # 0.60 -> 0.85（M8 送达段定位漂移的嫌疑）：机器人抱着一只 0.30x0.20x0.15 的周转箱
+    # 行驶时，箱子中心约在车前 0.57 m、远侧面约 0.72 m —— 都落在 0.60 门限**之外**，
+    # 这些"地图上不存在"的回波会进似然场打分，把粒子群往错误方向拉。实测送达结束时
+    # AMCL 位姿 (1.2452, 0.0783) 与 Gazebo 真值 (2.707, 2.126) 差了约 2.5 m，而取货时
+    # 只差 0.2 m —— 差别就是"手里有没有箱子"。抬到 0.85 让 AMCL 在持箱期间只信远处回波
+    # （负载最远 0.72 m < 0.85）。
+    laser_min_range: 0.85
     laser_model_type: likelihood_field
     max_beams: 90
     max_particles: 2000
@@ -29,8 +35,11 @@ amcl:
     odom_frame_id: odom
     pf_err: 0.05
     pf_z: 0.99
-    recovery_alpha_fast: 0.0
-    recovery_alpha_slow: 0.0
+    # 0.0/0.0 = 关掉增广 MCL 的随机重采样：粒子群一旦被坏里程计拖到错误假设就**再也
+    # 回不来**，而 M8 实测在本仿真里"轮式里程计 + 打滑"恰恰会给出错的偏航（见 base_driver
+    # 的 use_imu_yaw）。恢复成 nav2 默认量级，让 AMCL 有自救能力。
+    recovery_alpha_fast: 0.1
+    recovery_alpha_slow: 0.001
     resample_interval: 1
     robot_model_type: nav2_amcl::DifferentialMotionModel
     save_pose_rate: 0.5
@@ -233,7 +242,18 @@ local_costmap:
           raytrace_max_range: 3.0
           raytrace_min_range: 0.0
           obstacle_max_range: 2.5
-          obstacle_min_range: 0.0
+          # 为什么把标记门限抬到 0.55 m：M8 实测（机器人停在货架前、爪里夹着周转箱时
+          # 抓 360 束 /scan）有 57 束落在 0.85 m 以内，分成两簇 —— 前左 +3.5°…+46.6°
+          # 距离 0.258…0.443 m（夹爪 + 被夹的箱子），后左 +143.9°…+155.9° 距离
+          # 0.227…0.273 m（自身臂与底盘）。这些回波都在 robot_radius=0.4 的足迹**之内**，
+          # 一旦被标记成致命栅格，"机器人所在处即障碍"：behavior_server 反复报
+          # "Collision Ahead - Exiting Spin"，DWB 也整片找不到可行轨迹，于是把角速度压到
+          # 0.05 rad/s 级别 —— M8 送达段就是这样卡死的。全局代价地图早已用"不挂
+          # obstacle_layer"躲开同一个箱子（见下方 global_costmap 注释），局部层则用
+          # 标记门限躲开：0.55 m 覆盖住实测最远的 0.443 m，真实障碍（货架、墙面）仍在
+          # 静态地图里，规划避障不受影响。清空射线仍从 raytrace_min_range=0.0 起算，
+          # 所以近身残留不会被永久锁死。
+          obstacle_min_range: 0.55
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
         map_subscribe_transient_local: true

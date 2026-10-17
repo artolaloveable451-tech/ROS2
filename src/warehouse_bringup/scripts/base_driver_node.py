@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ROS 2 node: mecanum base driver (cmd_vel to wheels, joints to odometry)."""
+"""ROS 2 node: mecanum base driver (cmd_vel to wheels, joints + IMU to odometry)."""
 
 # 职责边界：本节点是"底盘抽象层"——上层只认 /cmd_vel 与 /odom，
 # 下面接的是仿真控制器（gz_ros2_control）还是真机电机驱动，它不关心。
@@ -9,7 +9,7 @@ import rclpy
 from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import Imu, JointState
 from std_msgs.msg import Float64MultiArray
 from tf2_ros import TransformBroadcaster
 
@@ -49,6 +49,14 @@ class BaseDriver(Node):
         self.declare_parameter('odom_position_stddev', 0.01)
         self.declare_parameter('odom_yaw_stddev', 0.02)
         self.declare_parameter('cmd_vel_timeout_s', 0.5)
+        # 偏航角速度的来源。M8 实测教训：麦轮在 DART 下只有各向同性摩擦，
+        # 原地转向时四个轮子必须侧向擦地，**轮速积分的 yaw 会系统性漂移**
+        # （实测一次任务后 AMCL 自认 (1.47, 1.07)、Gazebo 真值 (2.60, 2.46)，
+        # 差 1.8 m；而在取货点只有 0.08 m —— 漂移就发生在持箱行驶的转向段）。
+        # 陀螺仪直接测偏航角速度，不受打滑影响，故默认优先用它。
+        self.declare_parameter('use_imu_yaw', True)
+        self.declare_parameter('imu_topic', '/imu/data_raw')
+        self.declare_parameter('imu_timeout_s', 0.5)
 
         self._geometry = MecanumGeometry(
             wheel_radius=float(self.get_parameter('wheel_radius').value),
@@ -62,6 +70,9 @@ class BaseDriver(Node):
         self._cmd_timeout = float(self.get_parameter('cmd_vel_timeout_s').value)
         self._position_stddev = float(self.get_parameter('odom_position_stddev').value)
         self._yaw_stddev = float(self.get_parameter('odom_yaw_stddev').value)
+        self._use_imu_yaw = bool(self.get_parameter('use_imu_yaw').value)
+        self._imu_topic = str(self.get_parameter('imu_topic').value)
+        self._imu_timeout = float(self.get_parameter('imu_timeout_s').value)
 
         self._wheel_command_publisher = self.create_publisher(
             Float64MultiArray, str(self.get_parameter('wheel_command_topic').value), 10)
@@ -72,6 +83,7 @@ class BaseDriver(Node):
         self.create_subscription(
             Twist, str(self.get_parameter('cmd_vel_topic').value), self._on_cmd_vel, 10)
         self.create_subscription(JointState, '/joint_states', self._on_joint_states, 10)
+        self.create_subscription(Imu, self._imu_topic, self._on_imu, 10)
 
         # 状态：指令、测量、位姿
         self._commanded_twist = (0.0, 0.0, 0.0)
@@ -79,6 +91,8 @@ class BaseDriver(Node):
         self._last_cmd_time = None
         self._pose = (0.0, 0.0, 0.0)
         self._last_integration_time = self.get_clock().now()
+        self._imu_yaw_rate = 0.0
+        self._last_imu_time = None
 
         publish_rate = float(self.get_parameter('publish_rate').value)
         self.create_timer(1.0 / publish_rate, self._publish_odometry)
@@ -106,6 +120,23 @@ class BaseDriver(Node):
         velocities = [message.velocity[index] for index in indices]
         self._measured_twist = wheel_speeds_to_twist(*velocities, geometry=self._geometry)
 
+    def _on_imu(self, message: Imu) -> None:
+        """
+        Keep the latest gyro yaw rate.
+
+        imu_link 与 base_link 同向（无安装旋转），故 angular_velocity.z 就是车体偏航角速度。
+        """
+        self._imu_yaw_rate = float(message.angular_velocity.z)
+        self._last_imu_time = self.get_clock().now()
+
+    def _yaw_rate(self, now) -> tuple:
+        """Return (yaw_rate, from_imu): gyro when fresh, else wheel-based."""
+        if self._use_imu_yaw and self._last_imu_time is not None:
+            age = (now - self._last_imu_time).nanoseconds / 1e9
+            if age <= self._imu_timeout:
+                return self._imu_yaw_rate, True
+        return self._measured_twist[2], False
+
     def _cmd_is_fresh(self) -> bool:
         if self._last_cmd_time is None:
             return False
@@ -118,8 +149,9 @@ class BaseDriver(Node):
         dt = (now - self._last_integration_time).nanoseconds / 1e9
         self._last_integration_time = now
 
-        vx, vy, wz = self._measured_twist
-        self._pose = integrate_pose(*self._pose, vx, vy, wz, dt)
+        vx, vy = self._measured_twist[0], self._measured_twist[1]
+        yaw_rate, from_imu = self._yaw_rate(now)
+        self._pose = integrate_pose(*self._pose, vx, vy, yaw_rate, dt)
         x, y, yaw = self._pose
         qx, qy, qz, qw = yaw_to_quaternion(yaw)
         stamp = now.to_msg()
@@ -136,17 +168,19 @@ class BaseDriver(Node):
         odometry.pose.pose.orientation.w = qw
         odometry.twist.twist.linear.x = vx
         odometry.twist.twist.linear.y = vy
-        odometry.twist.twist.angular.z = wz
-        # 轮式里程计主要误差来自打滑：侧向与偏航给更大的方差，让 EKF 知道该信谁
+        odometry.twist.twist.angular.z = yaw_rate
+        # 轮式里程计主要误差来自打滑：侧向与偏航给更大的方差，让 EKF 知道该信谁。
+        # 偏航取自陀螺仪时按实测残差收小（陀螺仪不受轮子打滑影响）。
+        yaw_stddev = self._yaw_stddev * (0.25 if from_imu else 1.0)
         for index in (0, 7):
             odometry.pose.covariance[index] = self._position_stddev ** 2
         odometry.pose.covariance[14] = 1e6          # z 不可观测
         odometry.pose.covariance[21] = 1e6          # roll 不可观测
         odometry.pose.covariance[28] = 1e6          # pitch 不可观测
-        odometry.pose.covariance[35] = self._yaw_stddev ** 2
+        odometry.pose.covariance[35] = yaw_stddev ** 2
         odometry.twist.covariance[0] = self._position_stddev ** 2
         odometry.twist.covariance[7] = self._position_stddev ** 2
-        odometry.twist.covariance[35] = self._yaw_stddev ** 2
+        odometry.twist.covariance[35] = yaw_stddev ** 2
         self._odom_publisher.publish(odometry)
 
         transform = TransformStamped()

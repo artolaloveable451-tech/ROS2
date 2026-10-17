@@ -96,6 +96,8 @@ start_stack() {
     spawn_x:=$SPAWN_X spawn_y:=$SPAWN_Y spawn_yaw:=$SPAWN_YAW \
     > "$EVID/fault-$tag-sim-$TS.log" 2>&1 &
   SIM_PID=$!
+  # 控制器门读 spawner 日志（硬事实），不走 ros2 CLI：daemon 坏掉时它会假失败甚至卡死。
+  export CONTROLLER_LOG="$EVID/fault-$tag-sim-$TS.log"
   # 硬门槛：控制器没起来时 /joint_states 一帧都没有，夹爪必然"零行程"，
   # 那是**无效实验**而不是容错缺陷（详见 lib_ros_checks.sh 的说明）。
   if ! wait_for_controllers 90; then
@@ -107,6 +109,7 @@ start_stack() {
       spawn_x:=$SPAWN_X spawn_y:=$SPAWN_Y spawn_yaw:=$SPAWN_YAW \
       > "$EVID/fault-$tag-sim-retry-$TS.log" 2>&1 &
     SIM_PID=$!
+    export CONTROLLER_LOG="$EVID/fault-$tag-sim-retry-$TS.log"
     if ! wait_for_controllers 90; then
       say "FAIL  控制器始终未就绪（gz_ros2_control 未加载）—— 本轮实验无效，直接判失败"
       report_controllers | tee -a "$LOG"

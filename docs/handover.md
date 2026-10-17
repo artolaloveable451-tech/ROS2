@@ -1,4 +1,4 @@
-# 交接说明（M0–M7 已完成，M8 收尾中）
+# 交接说明（M0–M8 全部完成并通过端到端验收）
 
 > 本文面向"接手继续做"和"验收评审"两种用途：先给可复现的验收命令，再给已知限制与坑，
 > 最后给 M7/M8 的具体入口。技术细节与踩坑记录见 [`../README.md`](../README.md)，
@@ -15,21 +15,25 @@
 | M4 Nav2 | 完成 | 地图、参数（从官方派生）、两阶段启动的 Nav2 组合 |
 | M5 视觉感知 | 完成 | `object_perception_node`：HSV 检箱 + 深度 → `base_link` 位姿 |
 | M6 C++ MoveIt2 抓取 | 完成 | `grasp_action_server`（显式状态机）+ MoveIt 配置 + 物证验收 |
-| M7 异常容错（§8） | **未开始** | — |
-| M8 全链路调度（§9） | **未开始** | — |
+| M7 异常容错（§8） | 完成 | `grasp_action_server` 的力矩判打滑 / 超时分级 / 重试上限；`tools/wsl_fault_smoke.sh` 三种故障注入 A/B/C 全通过 |
+| M8 全链路调度（§9） | 完成 | `task_manager_node` 六态状态机（NAV_TO_SHELF→ALIGNING→GRASPING→NAV_TO_STATION→PLACING→DONE）+ 真伸臂放置；`tools/wsl_task_smoke.sh` 三条物证（搬走 / 落在台面 / 定位保真） |
 
 ## 2. 怎么复现验收（全部在 WSL 内、仓库根目录执行）
 
 ```bash
-# 一次性跑完 M0→M6 全阶梯（构建+单测 / 仿真 / 导航 / 抓取），产出单一证据文件
+# 一次性跑完 M0→M6 阶梯（构建+单测 / 仿真 / 感知+抓取；加 WITH_NAV=1 再含 M4 导航）
 WITH_NAV=1 bash tools/wsl_regression.sh          # 约 15~20 分钟
 # 证据：evidence/regression-<时间戳>.log，末行给出 PASS/FAIL 与失败级别数
+# 注意：回归脚本**不含 M7/M8**（它们是故障注入与端到端链路，各自要跑几百秒），
+# 所以 M7/M8 必须单独跑下一节那两条命令，别把 regression 的 PASS 当成全阶梯 PASS。
 
 # 单级重跑
 bash tools/wsl_build.sh          # M0-M1：colcon build + test + 接口 + xacro 校验
 bash tools/wsl_sim_smoke.sh      # M3：时钟/传感器/控制器/麦轮运动学 15 项
 bash tools/wsl_nav_smoke.sh      # M4：六生命周期节点 + NavigateToPose 定点精度与限速
 bash tools/wsl_grasp_smoke.sh    # M5+M6：感知位姿 → GraspBox → 物证（箱子世界 z 抬升）
+bash tools/wsl_fault_smoke.sh    # M7：故障注入 A（抓空）/ B（箱体偏移）/ C（规划超时）
+bash tools/wsl_task_smoke.sh     # M8：一条 WMS 指令端到端（取货→送达→放置）+ 三条物证
 ```
 
 Windows 侧镜像改动必须 `powershell -ExecutionPolicy Bypass -File tools\sync.ps1 up` 同步到
@@ -60,6 +64,10 @@ Windows 侧镜像改动必须 `powershell -ExecutionPolicy Bypass -File tools\sy
 5. **验收前必须干净起步**：跨轮残留进程会抢同名节点/服务；`/dev/shm` 的 `fastrtps_*` 残留段
    会导致"节点起得来但服务响应丢失"。脚本已内置前置清理 + 清 SHM + 重启 daemon +
    `tools/fastrtps_udp_only.xml`（只用 UDPv4）。手工起栈时建议照做。
+   **控制器就绪的判定别用 `ros2 control list_controllers`**：它依赖 ros2 daemon，
+   daemon 坏掉时会假失败（日志里四个 controller 全 `Configured and activated`，门却报没就绪），
+   2026-10-07 那次还整轮卡死十几分钟。验收脚本已改为读 bringup 日志里四个 spawner 的成功行
+   （`CONTROLLER_LOG` 由脚本导出），CLI 只作退化路径。
 6. **机器人上电停在六轴全零位**（肘部奇异）：少数情况下第一次预抓取会失败、靠重试成功。
    本轮实测多为首次成功，但**残余抖动仍在**；建议 M7 加"启动先走到非奇点准备姿态"。
 7. **仿真渲染**：`ign gazebo -s -r <world>` + `DISPLAY` + 软件 GL（`LIBGL_ALWAYS_SOFTWARE=1`
@@ -75,31 +83,102 @@ Windows 侧镜像改动必须 `powershell -ExecutionPolicy Bypass -File tools\sy
    base_driver.yaml / base_driver_node.py / test_kinematics.py）。详见 `docs/milestones.md` 的 M8 小节。
 10. **侧移（`linear.y`）在本仿真里不可信**：各向同性摩擦下没有辊子效应，实测伴随 −68° 寄生偏航。
     Nav2 的 DWB 是差速模型（`max_vel_y: 0.0`）从不下发侧移，所以不阻断链路，但**不要拿侧移当证据**。
+11. **抱着箱子行驶会污染 AMCL**：载荷回波进扫描，里程计与雷达匹配一起被带偏（M8 实测送达段
+    AMCL 与真值差 2.5 m，而取货时只差 0.2 m —— 唯一区别就是手里有没有箱子）。
+    `nav2_params.yaml` 的 `laser_min_range` 已从 0.12 → 0.60 → **0.85**（箱心约在车前 0.57 m、
+    远侧面约 0.72 m，必须整个挡在门限之外）。另外**全局代价地图故意不挂 `obstacle_layer`**
+    （只留 `static_layer` + `inflation_layer`）：否则箱子会被标成"机器人所在处即障碍"，
+    全局规划对该位姿直接"无解"；局部地图仍保留该层。
+12. **打包台台面高度是按臂展反推的，不是随便定的**：臂总长 0.68 m、`base_link` 只在地面上方
+    0.075 m，原先 0.75 m 的台面（顶面 0.78 m）**机械臂根本放不上去** —— 放置规划必失败，
+    而当时验收只看"位移 > 0.5 m"，所以箱子掉在地上也算过。现在台面 `<pose>0 0 0.32</pose>`
+    （顶面 0.35 m），站距 `packing_station,1.6,1.35`（前缘 1.85，离台 0.50 m）+ 前伸 0.60 m
+    → 箱心落 y≈1.95。**改台面高度或站距必须同步核对** `place_forward_/place_tool_z_`
+    与 `align_tolerance_m`；抬高台面会立刻把放置打回"规划失败"。
+13. **抓完必须先倒车**：视觉伺服会把车顶到离货架 0.4 m 以内，而 Nav2 的 `robot_radius` 也是
+    0.4 m —— 机器人自己落在致命格里，之后全局规划对它"无解"（症状是"站着不动却说规划失败"）。
+    抓取成功后 `_execute` 会 `_drive(-0.07, 0.0, 5.0)` 退约 0.35 m 再走。
+14. **物证判据要能被真值证伪**：M8 的两次假通过（箱子掉地上 / 定位偏 2.5 m）都是"只看状态机与
+    位移"造成的。写验收时先问"什么情况下这条判据会误判为 PASS"，再用 `ign model ... --pose`
+    这类独立真值去对。**同一份代码自报的成功不算证据。**
 
-## 4. M7（异常容错，PDF §8）入口
+## 4. M7（异常容错，PDF §8）—— 已完成
 
-**已具备的骨架**：`grasp_action_server` 里的显式状态机
-（`OPEN_GRIPPER→PRE_GRASP→APPROACH→CLOSE→VERIFY_GRIP→LIFT→[RELEASE]→DONE`）、
-`GraspBox.Result.error_code`（`ERROR_NO_TARGET / PLAN_FAILED / COLLISION_RISK / GRIP_SLIP /
-CANCELLED`）、`max_attempts` 重试上限、`/perception/detect_object` 服务。
+**落地内容**（都在 `grasp_action_server` 内，配 `tools/wsl_fault_smoke.sh` 三种注入）：
 
-建议顺序（每步都要有故障注入证据）：
+- 显式状态机 `OPEN_GRIPPER→PRE_GRASP→APPROACH→CLOSE→VERIFY_GRIP→LIFT→[RELEASE]→DONE`，
+  每步失败都带 `GraspBox.Result.error_code`（1 无目标 / 2 规划失败 / 3 打滑 / 5 碰撞风险 /
+  6 放置失败 / 7 取消 / 8 硬件）。**不能出现 `success=false` 却 `error_code=0`** —— 那等于
+  把原因藏起来，M8 排查时真被这个坑过一次。
+- **力矩判打滑**：`GraspBox.Feedback.grip_effort` 由指关节 `effort` 填充，抬起后复核
+  `grip_effort < slip_effort_drop_ratio(0.5) × 闭合时出力` 即判 `ERROR_GRIP_SLIP`。
+  位置判据在这里不够用：箱子滑脱时位置可能还看不出来，出力会先掉下去。
+- **失败快照**：记录下发次数与指关节速度（0 = 控制器没出力；非 0 而位置不动 = 机械卡阻），
+  这是把"夹爪没动"从"链路故障"里区分出来的唯一手段。
+- **重试与重定位**：最多 `max_attempts` 次，重试前重调 `/perception/detect_object` 修目标
+  （`relocalize_on_retry`，位移超过 `relocalize_max_shift` 才接受），不是原地撞同一个位姿。
+- **超时分级**：规划 10 s / 夹爪 15 s / 稳定 1.5 s 各自独立，超限返回错误码而不是卡死。
 
-1. **打滑/抓空判据升级**：现在用"净开口 vs 空夹位置"判接触，缺力矩/电流维度。
-   `GraspBox.Feedback.grip_effort` 已预留字段，接 `joint_states.effort` 或控制器反馈后填充。
-2. **视觉重定位**：抓取失败后回到预抓取位姿重新调 `/perception/detect_object` 并修正目标，
-   而不是原地重试（当前重试是重新接近同一目标位姿）。
-3. **超时与恢复上限**：规划/执行/夹爪各自独立超时，超限后进入安全状态（张开夹爪 + 退回预抓取）。
-4. **注入三种故障并验证**（PDF §8 明确要求）：抓空（把箱子挪走）、箱体偏移（改 world 里
-   `tote_picking` 的 pose）、超时（把 `plan_timeout` 调到极小）。
-5. **启动准备姿态**：消除第 3 节第 6 条的残余抖动。
-6. 同时建议接线 `start_task_manager` 之外的 `warehouse_task_manager` 空壳（M8 前先立骨架）。
+**实测证据**：`tools/wsl_fault_smoke.sh` 一次跑 A/B/C 全 PASS —— 抓空得 `GRIP_SLIP=3`；
+箱体偏移走重定位后受控恢复；规划超时得 `PLAN_FAILED=2`；三次服务端都没崩。
 
-## 5. M8（全链路调度，PDF §9）入口
+> 遗留（不影响验收）：抬起后"残余抖动"偶发，靠重试收敛。要根治得在启动时先走到非奇点准备姿态。
 
-`warehouse_msgs` 已有 `SubmitTask.srv` 与 `TaskState.msg`；`bringup.launch.py` 里
-`start_task_manager` 开关已声明但未接线。需要：任务队列 + 状态机（接单→导航→抓取→放置→回位）、
-Nav2 `NavigateToPose` 与 `GraspBox` 的编排、失败可重入与可取消、以及一条 WMS 指令的端到端证据。
+## 5. M8（全链路调度，PDF §9）—— 已完成
+
+`warehouse_task_manager/task_manager_node.py` 订 `/wms/submit_task`，内部六态状态机
+`NAV_TO_SHELF → ALIGNING → GRASPING → NAV_TO_STATION → PLACING → DONE`；
+`bringup.launch.py` 的 `start_task_manager`（以及 `grasp.launch.py`）都已接线 ——
+早期版本只起 MoveIt、没 include 抓取服务器，一路跑到 GRASPING 才报 `/grasp_box` 不可用。
+
+- **视觉伺服对准**：不是"导航到站就抓"，而是到位后用检测结果闭环收敛。偏航修正必须是
+  `+yaw_error`（写反过一次：越修越偏、目标滑出视野，距离在 0.5↔2.3 m 之间跳）；
+  判定同时看距离与**横向居中**（`align_lateral_tolerance_m` 现为 0.015，实测 −0.003 m；
+  早先 0.04 且只做转向、横向根本收不进来）。丢目标不判死，原地回扫；
+  `SEARCHING` 阶段真扫视而不是 `sleep`。
+- **放置 = 真伸臂**（最后一公里的修复）：`release_only` 先 `PLACE_TRANSIT`（抬到台面上方）
+  再 `PLACE_LOWER`（下放到落点），然后开夹爪、沿工具轴撤离。落点由
+  `place_forward_/place_lateral_/place_tool_z_` 给出，**朝向沿用抓取时的载箱位姿**
+  （箱子是侧面夹住的，工具朝向就是箱体姿态，凭空换朝向等于在空中翻箱）。
+
+**三条物证**（`tools/wsl_task_smoke.sh`，缺一条即 FAIL）：
+
+| 物证 | 判据 | 为什么必须有 |
+| --- | --- | --- |
+| 一 搬走了 | `tote_picking` 位移 > 0.5 m | 状态机自报 DONE 不算数 |
+| 二 落在台面 | 1.0≤x≤2.2、1.8≤y≤2.6、z≈0.425±0.1、立正度 > 0.7 | **原来只有物证一**：箱子从 0.45 m 掉到台前地上（真值 z=0.100、侧翻 roll=1.5708）位移 1.8 m，照样 PASS |
+| 三 定位保真 | 结束时 AMCL 与 Gazebo 真值误差 < 0.5 m | 原来持箱行驶时 AMCL 偏了约 2.5 m，仍报"到位成功" |
+
+> 物证二/三 是"用真值抓出假通过"之后补的：只看箱子动没动，机器人可以对着完全错误的
+> 位姿宣布成功、而箱子躺在地上。真值（`ign model ... --pose`）一查就露。
+
+### 最新验收：2026-10-17 首次三条物证全 PASS
+
+**证据**：`evidence/task-smoke-20261017-185417.log`（一轮约 11 分钟，末行 `结果: PASS`）
+
+| 项 | 实测 |
+| --- | --- |
+| 物证一 | 周转箱位移 > 0.5 m ✓ |
+| 物证二 | 真值落在打包台面上（x 1.0~2.2、y 1.8~2.6、z≈0.425、未侧翻）✓ |
+| 物证三 | AMCL=(1.624, 1.451) vs Gazebo 真值=(1.588, 1.454)，误差 **0.036 m** ✓ |
+
+同一轮的抓取现场（`/tmp/m8_grasp_probe.log`，按 TF 记录 `tool0` 实际轨迹）：底盘在
+(4.738, −0.719)、朝向 −82.6°；末端到 (4.780, **−1.132**, 0.362)，正落在箱子
+(4.8, −1.15, 0.375) 附近；夹爪开口 0.3400 → 0.3094 → **0.3049，出力 125.5 N**
+夹住，抬到 z=0.482 后带着 **120 N 恒力**走完送货段，贴台闭环
+（`贴台：车心 y=1.213 → 1.537 m`）后放下，任务完成。
+
+> **20261007 那轮的"PASS"只依据物证一**，按现在三条判据不算数；20261017-185417 是
+> 第一次三条全过。此前连续失败的两处根因与修复：
+> ①**横向偏差从不收敛** —— `burst_s` 原来只按距离误差算，距离一到 0.47 m，burst 掉到
+> 0.01~0.05 s，转向拿不到作用时间；改成"转向伺服 + 弧长 burst"
+> （`arc_m = max(|error|, |yaw_error| * position.x)`）后本轮实测横向 −0.003 m。
+> ②**近场幽灵候选** —— 机械臂自身表面回波给出 (0.200, 0.000, 0.450)，比真箱子"更近"
+> 被 `min()` 选中，抓取端对着 0.2 m 处合爪；新增 `target_min_distance_m: 0.30` 与
+> `target_max_height_m: 0.45→0.40` 双闸门。
+> 另外记一笔实测对照：本轮抓取成功时末端 z=0.362，而托盘上表面在 0.30 m、且托盘在前后
+> 方向比箱子外伸 7.5 cm —— 合爪位置过低（此前有轮次低到 0.288）容易被托盘前沿挡住，
+> 出现"开口停在 0.2840、出力 0.00"的假空夹。`grasp_z_bias` 保留为可配旋钮（默认 0）。
 
 ## 6. 等你决策的开放项
 

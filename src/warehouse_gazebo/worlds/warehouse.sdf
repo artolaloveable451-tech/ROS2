@@ -114,11 +114,19 @@
       <pose>6.2 -1.6 0.64 0 0 0</pose>
     </include>
 
-    <!-- ==================== 打包台（M8 的送达点） ==================== -->
+    <!-- ==================== 打包台（M8 的送达点） ====================
+         台面高度 0.32 m（顶面 0.35 m）是**按机械臂可达性定的**，不是随手挑的：
+         原先的台面 0.75 m（顶面 0.78 m）机械臂根本放不上去 —— 臂总长只有 0.68 m，
+         而 base_link 在轮轴高度 0.075 m，把箱心送到台面上方需要末端到 (0.55, 0, 0.78)，
+         距臂座约 0.9 m，规划必然失败（同一原因：货架 0.64 m 高的箱子当初也够不到，
+         所以才加了 0.30 m 的拣选托盘）。
+         降到 0.32 m 后箱心落点 0.425 m ≈ 抓取时的持箱高度 0.45 m，放置只是"前伸 + 微降"。
+         x/y 尺寸与四腿位置**保持不变**，所以已建好的 SLAM 静态地图（按 2D 投影生成）
+         依然有效，不需要重建地图。 -->
     <model name="packing_station">
       <static>true</static>
       <link name="table_top">
-        <pose>0 0 0.75 0 0 0</pose>
+        <pose>0 0 0.32 0 0 0</pose>
         <visual name="v">
           <geometry><box><size>1.2 0.8 0.06</size></box></geometry>
           <material>
@@ -131,28 +139,28 @@
         </collision>
       </link>
       <link name="leg_1">
-        <pose>0.55 0.35 0.36 0 0 0</pose>
-        <visual name="v"><geometry><box><size>0.06 0.06 0.72</size></box></geometry>
+        <pose>0.55 0.35 0.145 0 0 0</pose>
+        <visual name="v"><geometry><box><size>0.06 0.06 0.29</size></box></geometry>
           <material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.35 0.35 0.35 1</diffuse></material></visual>
-        <collision name="c"><geometry><box><size>0.06 0.06 0.72</size></box></geometry></collision>
+        <collision name="c"><geometry><box><size>0.06 0.06 0.29</size></box></geometry></collision>
       </link>
       <link name="leg_2">
-        <pose>-0.55 0.35 0.36 0 0 0</pose>
-        <visual name="v"><geometry><box><size>0.06 0.06 0.72</size></box></geometry>
+        <pose>-0.55 0.35 0.145 0 0 0</pose>
+        <visual name="v"><geometry><box><size>0.06 0.06 0.29</size></box></geometry>
           <material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.35 0.35 0.35 1</diffuse></material></visual>
-        <collision name="c"><geometry><box><size>0.06 0.06 0.72</size></box></geometry></collision>
+        <collision name="c"><geometry><box><size>0.06 0.06 0.29</size></box></geometry></collision>
       </link>
       <link name="leg_3">
-        <pose>0.55 -0.35 0.36 0 0 0</pose>
-        <visual name="v"><geometry><box><size>0.06 0.06 0.72</size></box></geometry>
+        <pose>0.55 -0.35 0.145 0 0 0</pose>
+        <visual name="v"><geometry><box><size>0.06 0.06 0.29</size></box></geometry>
           <material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.35 0.35 0.35 1</diffuse></material></visual>
-        <collision name="c"><geometry><box><size>0.06 0.06 0.72</size></box></geometry></collision>
+        <collision name="c"><geometry><box><size>0.06 0.06 0.29</size></box></geometry></collision>
       </link>
       <link name="leg_4">
-        <pose>-0.55 -0.35 0.36 0 0 0</pose>
-        <visual name="v"><geometry><box><size>0.06 0.06 0.72</size></box></geometry>
+        <pose>-0.55 -0.35 0.145 0 0 0</pose>
+        <visual name="v"><geometry><box><size>0.06 0.06 0.29</size></box></geometry>
           <material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.35 0.35 0.35 1</diffuse></material></visual>
-        <collision name="c"><geometry><box><size>0.06 0.06 0.72</size></box></geometry></collision>
+        <collision name="c"><geometry><box><size>0.06 0.06 0.29</size></box></geometry></collision>
       </link>
       <pose>1.6 2.2 0 0 0 0</pose>
     </model>

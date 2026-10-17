@@ -34,8 +34,8 @@ M3 完成（构建 81 项测试全绿 + 仿真运行期 15/15 通过）；
 | M4 Nav2 | 完成（**系统性到位误差已消除**，横向散布待收敛） | `evidence/nav-smoke-20260926-12*.log`（容差 0.10 后两次） | 收紧 `xy_goal_tolerance` 0.25→**0.10** 后：x 方向误差 **0.074 / 0.089 m**（原 0.13~0.24，"差一点没到"的系统性项消失），总误差 **0.226 / 0.186 m**（远离 0.35 阈值；此前出现过 0.378 m 离群）。残余为 **y 方向横向散布 0.16~0.21 m**，来源未定位 —— **对 M8 的影响**：抓取站距按厘米标定，故"导航→抓取"必须插入视觉伺服微调 |
 | M5 视觉 | 完成 | `evidence/regression-20260926-100302.log`（抓取段内含检测） | 检测 `blue_tote` (0.471, 0, 0.307) m，距离 0.284 m |
 | M6 抓取 | **完成** | `evidence/grasp-smoke-20260926-115048.log`（最新一次：`attempts=1`、抬升 **0.080 m** = 命令值） | 接触确认开口 0.3000 ≈ 箱宽 0.30；夹住出力 65 N。历史回归证据另见 `evidence/regression-20260926-100302.log`（四级全通、134 项测试 0 失败） |
-| M7 异常容错 | **功能项全部完成**（§8 逐条有运行期证据；平台侧 `joint_states` 断流仍待定位） | `evidence/grasp-smoke-20260926-115048.log`、`evidence/fault-smoke-*.log` | 准备姿态（轨迹含 `HOME`，首次尝试即成功）；夹爪闭环确认（失败给 `ERROR_HARDWARE=8`）；**视觉重定位端到端救回失败**（轨迹含 `RE_LOCALIZE`，`attempts=2` 第 2 次成功）；**力矩判打滑**实测出力链 0 → 65.44 N → 59.98 N；规划超时运行时可调并映射 `ERROR_TIMEOUT=4`；故障注入三场景（抓空 `GRIP_SLIP=3` / 箱体偏移受控 / 超时 `PLAN_FAILED=2`） |
-| M8 全链路 | **完成（端到端 PASS）** | `evidence/task-smoke-20260926-18*.log` | 一条 WMS 指令走完 **7 步状态机**：`NAV_TO_SHELF→ALIGNING→GRASPING→NAV_TO_STATION→PLACING→DONE` ✓；物证：周转箱被搬到工位（位移 > 0.5 m）✓。收尾期间修掉 4 处真实缺陷：目标高度过滤（挡货架上层同类箱）、抓完先倒车脱离货架膨胀区、AMCL `laser_min_range` 提到 0.60 忽略载荷回波、放置目标被 `frame_id` 检查误拒（`release_only` 不需要位姿） |
+| M7 异常容错 | **功能项全部完成**（§8 逐条有运行期证据；`joint_states` 断流经专测证明是空闲期常态、与抓取无关） | `evidence/grasp-smoke-20260926-115048.log`、`evidence/fault-smoke-*.log` | 准备姿态（轨迹含 `HOME`，首次尝试即成功）；夹爪闭环确认（失败给 `ERROR_HARDWARE=8`）；**视觉重定位端到端救回失败**（轨迹含 `RE_LOCALIZE`，`attempts=2` 第 2 次成功）；**力矩判打滑**实测出力链 0 → 65.44 N → 59.98 N；规划超时运行时可调并映射 `ERROR_TIMEOUT=4`；故障注入三场景（抓空 `GRIP_SLIP=3` / 箱体偏移受控 / 超时 `PLAN_FAILED=2`） |
+| M8 全链路 | **完成（端到端 PASS，且经 Gazebo 独立真值验收）** | `evidence/task-smoke-20261017-185417.log`（三条物证**首次全 PASS**：物证三误差 0.036 m；`20261007-13*.log` 那轮只按旧判据·物证一判过） | 一条 WMS 指令走完 **6 步状态机**：`NAV_TO_SHELF→ALIGNING→GRASPING→NAV_TO_STATION→PLACING→DONE` ✓；**三条物证**：①周转箱位移 > 0.5 m ②最终落在台面上（x 1.0~2.2、y 1.8~2.6、z 0.425±0.1、立正度 > 0.7 未侧翻）③送达后 AMCL 与 Gazebo 真值 xy 误差 < 0.5 m。收尾修掉 11 处真实缺陷：目标高度过滤（挡货架上层同类箱）、抓完先倒车脱离货架膨胀区、AMCL `laser_min_range` 提到 0.85 + 全局代价地图摘 `obstacle_layer`、放置目标被 `frame_id` 检查误拒、抓取节点初始化竞态、**工位点与台子几何不符（台面 0.75→0.32 m、站距 0.50 m）**、**`release_only` 只开夹爪（改真伸臂 `PLACE_TRANSIT`/`PLACE_LOWER`）**、**放置落点 0.60 m 超出臂展（改 0.48 m，由 `tools/place_reach_probe.py` 定值）**、**轮式里程计偏航在打滑下漂移 1.8 m（底盘改用陀螺仪积分 + 恢复 AMCL `recovery_alpha_*`）**、**判据假阴性（`tools/endpoint_check.py` 取代依赖 ros2 daemon 的 `ros2 action info`）**、**验收脚本的控制器门本身也依赖 daemon（daemon 卡死时把"四个全 active"判成"未就绪"，改为读 spawner 日志）**。⚠️ 早先那轮"全绿 PASS"是假通过 —— 箱子侧翻躺在台前地上，由**独立真值**（`ign model --model tote_picking --pose`）抓出，判据因此收紧为上述三条 |
 
 > M6 期间为解除机械布局冲突做了两处改动，均**已回验 M4 无回归**：
 > 激光雷达从车体中心线 `(0.16, 0, 0.34)` 挪到前侧偏置 `(0.15, -0.14, 0.34)`（高度不变，
@@ -73,6 +73,67 @@ Gazebo 真值却是 (4.771, 0.000, yaw **0.0°**)：定位系统认为它转了 
 （③ 实测有 −68° 寄生偏航、odom 与真值严重不符）。Nav2 的 DWB 是差速模型
 （`max_vel_y: 0.0`），从不下发侧移，故不阻断导航链路；但"麦轮全向能力"在本仿真中
 只有**前进与旋转**两项可信，侧移一项不得作为验收证据。
+
+## M8 第二轮复验：真伸臂放置为何失败，以及"定位到底在哪一段丢的"
+
+第一轮"最后一公里"修完后重跑，结果是 **FAIL（4 项）**，证据 `evidence/task-smoke-20261007-132307.log`：
+
+- 任务链 `NAV_TO_SHELF→ALIGNING→GRASPING→NAV_TO_STATION→PLACING→**FAILED**`，
+  失败信息 `抓取失败 error_code=6 放置失败：无法抬到台面上方（转场规划失败）` ——
+  我新写的 `PLACE_TRANSIT` 规划不出解，被自己的错误码如实报了出来（报错机制本身是对的）。
+- 物证二 FAIL：箱子真值 `x=2.492 y=2.827 z=0.150 立正度 0.000` —— 侧翻躺在地上。
+- 物证三 FAIL：送达段 `AMCL=(1.471, 1.066)` vs Gazebo 真值 `(2.603, 2.464)`，误差 **1.799 m**；
+  而**同一份日志里取货点的误差只有 0.083 m**（AMCL 4.7044/−0.5872 vs 真值 4.735/−0.510）
+  —— 一句话定位：**漂移发生在持箱行驶段，不是全程**。
+
+**根因一：放置落点超出臂展（硬约束，纯数学可判定）**。
+`place_forward_` 我按"台子在前方"写死 0.60 m。`tools/arm_workspace.py` 的链常数
+（`ARM_BASE=(-0.10,0,0.18)`、`OFFSETS=[0.02,0.08,0.20,0.18,0.10,0.07]`、`TOOL_OFFSET=0.05`）
+配上"工具 Z 轴水平前伸、工具 X 轴朝下"的载箱姿态，`tools/place_reach_probe.py` 给出的表：
+
+| base_link z | x=0.46 | 0.48 | 0.50 | 0.52 | 0.54 | 最大可达 x |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.29 | 0.0 | 0.0 | 0.1 mm | 20.1 | 40.1 | 0.50 m |
+| 0.33 | 0.0 | 0.0 | 2.6 mm | 22.5 | 45.1 | 0.50 m |
+| 0.35（台面） | 0.0 | 0.0 | 5.1 mm | 24.9 | 48.5 | 0.48 m |
+| 0.40（转场） | 0.0 | 0.0 | 14.8 mm | 36.2 | 60.5 | 0.48 m |
+
+（单位 mm，位置误差；0.60 m 处实测 105.6 mm，完全不可达。）
+**`x=0.48` 在任何高度都是 0.0 mm**，故取 0.48/0.35/抬 4 cm。几何不变式：
+机器人被 `robot_radius` 0.40 m 挡在台面近边 (y=1.80) 之前，箱子沿进给方向还有 0.10 m 半深
+→ **落点所需前伸恒为 0.50 m**，这是"站位—臂展—台面高度"三者之间唯一的自由度。
+
+**根因二：轮式偏航漂移，AMCL 又没有自救能力**。
+`tools/generate_map.py` 的 `SHELVES`/`PACKING_STATION` 与世界 `warehouse.sdf` 同值
+→ 地图与世界严格一致，1.8 m 不是地图错，只能是**里程计偏航错**
+（M8 已证：各向同性摩擦下转向靠四轮侧向擦地，轮速积分必然谎报偏航）。
+而 `nav2_params.yaml` 里 `recovery_alpha_fast/slow` 都是 **0.0**，等于关掉增广 MCL 的随机重采样
+—— 粒子群被坏里程计拖到错误假设后**再也回不来**。
+修复：① 底盘里程计的偏航角速度改取**陀螺仪** `/imu/data_raw`（`use_imu_yaw`，超时退回轮速）；
+② `recovery_alpha_fast/slow` 恢复 0.1/0.001。
+验证（`tools/wsl_motion_probe.sh`，真值 vs odom）：
+
+| 动作 | 真值 yaw 增量 | odom yaw 增量 | 差 |
+| --- | --- | --- | --- |
+| 纯旋转（命令 0.5 rad/s） | −165.6° | −165.8° | **0.2°** |
+| 前进+旋转 | 178.7° | 178.8° | **0.1°** |
+
+（修复前同项差约 26°：命令 143° 时真值 158.1°、odom 131.8°。）
+侧移仍然不可行（③ 真值几乎不动 0.03 m 而 odom 谎报 0.91 m）—— 已知限制，Nav2 按差速配置不走侧移。
+
+**根因三（验收侧）：控制器门依赖 ros2 daemon，把"已就绪"判成"没就绪"**。
+`tools/lib_ros_checks.sh` 的 `wait_for_controllers` 原本调 `ros2 control list_controllers`，
+而本机 daemon 会坏 —— 坏掉时 `ros2` CLI **立刻报错**
+（`xmlrpc.client.Fault: <class 'RuntimeError'>: !rclpy.ok()`）而不是返回数据。
+2026-10-07T13:52 的复验里，四个控制器 13:52:36 就全部 `Configured and activated`，
+门却每次都拿到这个 Fault，于是在 90 s 后判"控制器 90s 内未全部 active —— 本轮实验无效"，
+整轮 M8 验收作废（同一状态下 `ros2 topic echo` 也全部报错，
+`tf2_echo map odom` 又让"本地化就绪"白等 8 分钟）。修复：门改为**读 bringup 日志**里四个 spawner
+的成功行（`grep -aE "Configured and activated.*<名字>"`，日志路径由各验收脚本导出为
+`CONTROLLER_LOG`），CLI 只作"没给日志"时的退化路径并加 `timeout -k` 兜底；
+起栈前再加一次 `ros2 daemon stop/start`（CLI 读话题的前提，实测能把坏 daemon 治好）。
+教训与 M8 最后一公里同源：**判据要么读硬事实（spawner 日志、Gazebo 真值），
+要么就会读到一个自己会坏的中间人（daemon）**。
 
 ## 已确定的技术决策（含被环境推翻的原假设）
 

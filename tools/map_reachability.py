@@ -80,7 +80,8 @@ def clearance_map(width, height, pixels, resolution):
     blocked = bytearray(width * height)
     for row in range(height):
         for column in range(width):
-            blocked[row * width + column] = 0 if pixels[row * width + column] >= FREE_THRESHOLD else 1
+            occupied = pixels[row * width + column] >= FREE_THRESHOLD
+            blocked[row * width + column] = 0 if occupied else 1
     dist = [None] * (width * height)
     queue = deque()
     for index in range(width * height):

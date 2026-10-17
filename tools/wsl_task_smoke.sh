@@ -20,6 +20,14 @@ SOURCE_SHELF="${SOURCE_SHELF:-A3}"
 DEST_STATION="${DEST_STATION:-packing_station}"
 BOX_LABEL="${BOX_LABEL:-blue_tote}"
 
+# 演示开关（默认值 = 验收原行为，一字不变）：
+#   GAZEBO_HEADLESS=false  用 WSLg 把 Gazebo 窗口投到 Windows 桌面（tools/wsl_gui_demo.sh 用）
+#   DEMO_KEEP_ALIVE=1      结论跑完后**不关栈**，人能继续看着窗口（配 tools/wsl_stop_sim.sh 收尾）
+# 演示为什么不另写一份脚本：必须和验收共用同一条代码路径，否则"演示正常、验收失败"
+# 这类漂移没法归因 —— 这里只翻开关，流程本身不动。
+GAZEBO_HEADLESS="${GAZEBO_HEADLESS:-true}"
+DEMO_KEEP_ALIVE="${DEMO_KEEP_ALIVE:-0}"
+
 mkdir -p "$EVID"
 cd "$WS" || exit 1
 source /opt/ros/humble/setup.bash
@@ -43,6 +51,23 @@ probe_ready() {
 tote_pose() {
   timeout 12 ign topic -e -t /world/warehouse/pose/info -n 1 2>/dev/null \
     | awk '/name: "tote_picking"/{found=1} found && /x:|y:/{printf "%s ", $2} found && /z:/{print $2; exit}'
+}
+
+# 周转箱的真值位姿 + "站没站直"：输出的第 4 个数是箱子自身 z 轴在世界 z 上的投影
+# （1 - 2(qx²+qy²)）。1.0 = 完全立正，0 = 躺倒，-1 = 底朝天。只看 xyz 无法区分
+# "箱子端正放在台面上"和"箱子侧翻躺在地上" —— M8 实测前者被人当成后者放过去了。
+tote_truth() {
+  timeout 12 ign topic -e -t /world/warehouse/pose/info -n 1 2>/dev/null \
+    | awk '/name: "tote_picking"/{f=1} f && /x:|y:|z:|w:/{v[n++]=$2}
+           f && n>=7{printf "%.3f %.3f %.3f %.3f\n", v[0], v[1], v[2],
+                     1 - 2*(v[3]*v[3] + v[4]*v[4]); exit}'
+}
+
+# 机器人的世界坐标（用于对照 AMCL 估计，判断"持箱行驶有没有把定位带偏"）
+robot_xy() {
+  timeout 12 ign topic -e -t /world/warehouse/pose/info -n 1 2>/dev/null \
+    | awk '/name: "warehouse_robot"/{f=1} f && /x:|y:/{v[n++]=$2}
+           f && n>=2{printf "%.3f %.3f\n", v[0], v[1]; exit}'
 }
 
 # **Gazebo 真值**位姿（模型名 warehouse_robot，见 sim.launch.py 的 -name）。
@@ -88,15 +113,29 @@ if ! ensure_no_stale_sim; then
   exit 1
 fi
 
+# ros2 daemon 既会给假失败、也会自己坏掉：坏掉时所有 `ros2 topic echo` 立刻抛
+# `xmlrpc.client.Fault: <class 'RuntimeError'>: !rclpy.ok()` 而**不是**返回数据 ——
+# 2026-10-07 的复验就吃了这个亏：CLI 一路报错，"本地化就绪"白等 8 分钟，
+# 现象还被误读成"脚本卡死"。验收里多处要读话题，起栈前先把 daemon 重启干净。
+ros2 daemon stop >/dev/null 2>&1
+sleep 1
+ros2 daemon start >/dev/null 2>&1
+sleep 2
+say "   已重启 ros2 daemon（CLI 读话题前提）"
+
 # 一个顶层 bringup 拉起仿真、感知、MoveIt、任务调度（M8 起全部接线完成），
 # Nav2 仍分两阶段单独起：导航代价地图在配置期就要求 map->odom，定时器赌不起。
 setsid ros2 launch warehouse_bringup bringup.launch.py \
   start_gazebo:=true start_perception:=true start_moveit:=true start_task_manager:=true \
-  use_sim_time:=true gazebo_headless:=true \
+  use_sim_time:=true gazebo_headless:=$GAZEBO_HEADLESS \
   spawn_x:=$SPAWN_X spawn_y:=$SPAWN_Y spawn_yaw:=$SPAWN_YAW \
   > "$EVID/task-bringup-$TS.log" 2>&1 &
 SIM_PID=$!
 say "1) bringup（仿真+感知+MoveIt+调度）已启动（pid=$SIM_PID）"
+
+# 控制器门读这份日志：spawner 的 "Configured and activated" 是硬事实，比 ros2 CLI 可靠
+# （本机 daemon 坏掉时 CLI 会假失败，2026-10-07 那次还卡死十几分钟，整轮验收作废）。
+export CONTROLLER_LOG="$EVID/task-bringup-$TS.log"
 
 if ! wait_for_controllers 90; then
   say "FAIL  控制器 90s 内未全部 active —— 本轮实验无效"
@@ -119,7 +158,9 @@ setsid ros2 launch warehouse_bringup nav2.launch.py use_sim_time:=true stage:=lo
   > "$EVID/task-nav2-loc-$TS.log" 2>&1 &
 LOC_PID=$!
 MAP_READY=0
-for _ in $(seq 1 60); do
+# 这条只是**信息性**的（不为 0 也不 FAIL）：每轮 `tf2_echo` 在拿不到变换时要等满
+# 超时，60 轮就是 8 分钟白等 —— 真正的就绪判据是后面 /navigate_to_pose 的等待。
+for _ in $(seq 1 20); do
   sleep 2
   if timeout 6 ros2 run tf2_ros tf2_echo map odom 2>/dev/null | grep -q Translation; then
     MAP_READY=1
@@ -136,17 +177,22 @@ fi
 
 for _ in $(seq 1 60); do
   sleep 2
-  if timeout 8 ros2 service list 2>/dev/null | grep -q '^/navigate_to_pose'; then break; fi
+  if timeout 30 python3 "$WS/tools/endpoint_check.py" action /navigate_to_pose 5 \
+      >/dev/null 2>&1; then break; fi
 done
 
+# 三个前提都改用 tools/endpoint_check.py（DDS 图 + ActionClient），不走 ros2 daemon：
+# 本机 daemon 会坏，`ros2 service list` / `ros2 action info` 会给假阴性 —— M8 复验时
+# 抓取动作服务器明明在线却被判 FAIL。另外，门槛必须查"**服务端**存在"：
+# `ros2 action list` 会把只有客户端的 action 也列出来，于是上一轮一路跑到 GRASPING
+# 才报 /grasp_box 不可用。
 check "任务调度服务在线" bash -c \
-  "timeout 15 ros2 service list 2>/dev/null | grep -q '^/wms/submit_task\$'"
+  "timeout 30 python3 \"$WS/tools/endpoint_check.py\" service /wms/submit_task 20 | grep -q '^OK'"
 check "抓取动作服务器在线" bash -c \
-  "timeout 15 ros2 action info /grasp_box 2>/dev/null | grep -qE 'Action servers?: [1-9]'"
-# 门槛必须查"**服务端**存在"：`ros2 action list` 会把只有客户端的 action 也列出来，
-# 上一轮它明明没有服务端却打印 PASS，于是一路跑到 GRASPING 才报 /grasp_box 不可用。
+  "timeout 45 python3 \"$WS/tools/endpoint_check.py\" action /grasp_box 25 | grep -q '^OK'"
 check "感知服务在线" bash -c \
-  "timeout 15 ros2 service list 2>/dev/null | grep -q '^/perception/detect_object\$'"
+  "timeout 30 python3 \"$WS/tools/endpoint_check.py\" service /perception/detect_object 20 \
+   | grep -q '^OK'"
 
 # 感知链路的**数据面**前提条件：M8 比 M6/M7 多背 Nav2 + move_group + 调度，负载更重，
 # 而实测 /joint_states 会周期性断流（415 次 >100ms 空档、最长 2.55s）—— 相机桥接同样可能被拖停。
@@ -206,18 +252,39 @@ if [ "$GRABBED" -ne 1 ]; then
 fi
 
 TOTE_AFTER=$(tote_pose)
+TOTE_TRUTH=$(tote_truth)
 say "   任务后 tote_picking 世界坐标 = ${TOTE_AFTER:-（查询失败）}"
+say "   任务后 tote_picking 真值 x y z 立正度 = ${TOTE_TRUTH:-（查询失败）}"
 
 if [ -n "$TOTE_BEFORE" ] && [ -n "$TOTE_AFTER" ]; then
-  # 物证：箱子必须离开取货位（4.8, -1.15）并到达工位（1.6, 2.2）附近
+  # 物证一：箱子必须离开取货位（4.8, -1.15）
   MOVED=$(awk -v b="$TOTE_BEFORE" -v a="$TOTE_AFTER" 'BEGIN{
     split(b, bb, " "); split(a, aa, " ");
     d = sqrt((aa[1]-bb[1])^2 + (aa[2]-bb[2])^2);
     print (d > 0.5) ? 1 : 0 }')
   if [ "$MOVED" -eq 1 ]; then
-    say "PASS  物证：周转箱被搬运（位移 > 0.5 m）"
+    say "PASS  物证一：周转箱被搬运（位移 > 0.5 m）"
   else
-    say "FAIL  物证：周转箱几乎没动（状态机自报 DONE 也不能算数）"
+    say "FAIL  物证一：周转箱几乎没动（状态机自报 DONE 也不能算数）"
+    FAIL=$((FAIL + 1))
+  fi
+
+  # 物证二：箱子必须**放在台面上**，而不是被丢在台前的地上。
+  # 为什么必须加这一条：原判据只有"位移 > 0.5 m"，而 M8 实测箱子从 0.45 m 掉到
+  # (3.278, 2.196, 0.100) 并侧翻（roll=1.5708）—— 位移 1.8 m，判据照样 PASS。
+  # 台面顶 0.35 m、箱高 0.15 m -> 端正放好的箱心 z = 0.425；地面上的箱心 z ≈ 0.075。
+  # 立正度 = 箱子自身 z 轴在世界 z 上的投影，> 0.7 才算没翻（侧翻 = 0，底朝天 = -1）。
+  ON_TABLE=$(awk -v t="$TOTE_TRUTH" 'BEGIN{
+    if (t == "") { print 0; exit }
+    split(t, v, " ");
+    x = v[1]; y = v[2]; z = v[3]; up = v[4];
+    ok_pos = (x >= 1.0 && x <= 2.2 && y >= 1.8 && y <= 2.6 && z >= 0.33 && z <= 0.55);
+    ok_up  = (up > 0.7);
+    print (ok_pos && ok_up) ? 1 : 0 }')
+  if [ "$ON_TABLE" -eq 1 ]; then
+    say "PASS  物证二：周转箱端正放在打包台面上（x 1.0~2.2, y 1.8~2.6, z≈0.425, 未侧翻）"
+  else
+    say "FAIL  物证二：周转箱不在台面上或已侧翻（真值：${TOTE_TRUTH:-查询失败}）"
     FAIL=$((FAIL + 1))
   fi
 else
@@ -225,11 +292,42 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+# 物证三：定位保真。M8 实测送达段 AMCL 与真值差了约 2.5 m 却仍"到位"——
+# 没有这一条，机器人可以对着一个完全错误的位姿宣布成功（真值一查就露）。
+AMCL_XY=$(timeout 10 ros2 topic echo --once /amcl_pose --field pose.pose.position 2>/dev/null \
+  | awk '/x:/{x=$2} /y:/{y=$2} END{ if (x != "" && y != "") printf "%.3f %.3f\n", x, y }')
+TRUTH_XY=$(robot_xy)
+if [ -n "$AMCL_XY" ] && [ -n "$TRUTH_XY" ]; then
+  LOC=$(awk -v a="$AMCL_XY" -v t="$TRUTH_XY" 'BEGIN{
+    split(a, aa, " "); split(t, tt, " ");
+    d = sqrt((aa[1]-tt[1])^2 + (aa[2]-tt[2])^2);
+    printf "%.3f %d\n", d, (d < 0.5) ? 1 : 0 }')
+  LOC_D=${LOC%% *}
+  LOC_OK=${LOC##* }
+  say "   定位保真：AMCL=($AMCL_XY)  Gazebo 真值=($TRUTH_XY)  误差=${LOC_D} m"
+  if [ "$LOC_OK" -eq 1 ]; then
+    say "PASS  物证三：AMCL 与真值一致（误差 < 0.5 m）"
+  else
+    say "FAIL  物证三：定位漂移过大（误差 ${LOC_D} m ≥ 0.5 m，DONE 不可信）"
+    FAIL=$((FAIL + 1))
+  fi
+else
+  say "FAIL  物证三：拿不到 AMCL 位姿或机器人真值（AMCL='${AMCL_XY}' 真值='${TRUTH_XY}'）"
+  FAIL=$((FAIL + 1))
+fi
+
 say ""
 say "--- 任务调度日志尾部 ---"
 grep -E 'task_manager' "$EVID/task-bringup-$TS.log" 2>/dev/null | tail -8 | tee -a "$LOG"
 
-cleanup_all
+case "$DEMO_KEEP_ALIVE" in
+  1|true|yes)
+    say "演示模式：整套栈保持运行（Gazebo 窗口留着）。关闭请执行: bash tools/wsl_stop_sim.sh"
+    ;;
+  *)
+    cleanup_all
+    ;;
+esac
 
 say ""
 say "=== 结论 ==="

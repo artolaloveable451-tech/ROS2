@@ -24,3 +24,8 @@ base_driver:
     odom_position_stddev: 0.01
     odom_yaw_stddev: 0.02
     cmd_vel_timeout_s: 0.5   # 超时未收到指令就当停止（安全兜底）
+    # 偏航角速度取自陀螺仪：M8 实测轮速积分的 yaw 在打滑下会系统性漂移
+    # （一次任务后 AMCL 与真值差 1.8 m，取货点只差 0.08 m），陀螺仪不受打滑影响。
+    use_imu_yaw: true
+    imu_topic: /imu/data_raw   # 仿真由 ros_gz_bridge 提供；真机若用 M2 的 /imu/data 改这里
+    imu_timeout_s: 0.5         # 超时则退回轮速积分（保证没有 IMU 时行为不变）

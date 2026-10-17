@@ -57,11 +57,35 @@ public:
     // 命令也必须明显小于 URDF 行程上限（0.07），否则被限位钳制后两指只会刚好贴住箱面
     // （实测开口 0.3050，差 2.5 mm 没接触），抬起必打滑。
     closed_position_ = declare_parameter("closed_position", 0.056);
+    // 全开开口对应 URDF 的指间距（gripper_finger_offset 0.18 -> 内侧面 ±0.17，开口 0.34）。
+    // **不要**为了"目标偏在心轴外"放宽它：20261014-234353 实测放到 0.38 后，两指在 ±0.162 m
+    // 就被箱子两侧的托盘块/货架结构挡住（开口停在 0.3240、出力 2.35 N，判"只贴住未夹紧"），
+    // M6 台架与 M8 现场双双失败。偏置问题改由姿态解决 —— grasp_orientation 已与车体对齐
+    // （工具 Z 取车体正前方），斜角只剩摆正残差 ≤2.9°，对角投影 0.310 m，0.34 够用。
     finger_open_gap_ = declare_parameter("finger_open_gap", 0.34);
     tool_stand_off_ = declare_parameter("tool_stand_off", 0.058);
     approach_retreat_ = declare_parameter("approach_retreat", 0.10);
-    lift_height_ = declare_parameter("lift_height", 0.08);
+    // 抬起高度 0.12（原 0.08）：到站后底盘还要"贴台"前顶约 0.3 m 才够得着台面，载箱时
+    // 箱底只比台面顶高 2 cm，指尖容易刮到台沿；抬到 0.12 后箱底约高 6 cm。
+    lift_height_ = declare_parameter("lift_height", 0.12);
     lift_retreat_ = declare_parameter("lift_retreat", 0.10);
+    // 放置动作（release_only）的落点，base_link 下。数值由 tools/place_reach_probe.py 定：
+    // 机器人被 nav2 的 robot_radius 0.40 m 挡在台面近边 (y=1.80) 之前，箱子沿进给方向
+    // 还有 0.10 m 半深 -> 落点所需前伸恒为 0.50 m。
+    // 而这条臂在"工具 Z 轴水平前伸"的载箱姿态下，x=0.48 在任何高度误差都是 0.0 mm，
+    // x=0.50 只在 z<=0.33 可用（z=0.35 时 5.1 mm），x=0.52 起就 20 mm 以上（见探针表）。
+    // 故取 0.48：任务端到站后会把车心"贴台"补到 y=1.52，箱心落世界 y=2.00（台面近边
+    // 1.80 之内 20 cm，整只箱子都在台面上，见 task_manager 的 _creep_to_table）。
+    // 台面 0.35 m、箱高 0.15 m、base_link 离地 0.075 m -> 箱心 base_link z = 0.35。
+    // 转场只抬 4 cm（z=0.39 时 x=0.48 误差仍 0.0 mm），先原地抬升再前伸。
+    place_forward_ = declare_parameter("place_forward", 0.48);
+    place_lateral_ = declare_parameter("place_lateral", 0.0);
+    // place_tool_z 是**工具**高度，不是箱底高度：无偏置抓取时箱底≈工具高度，所以 0.35
+    // 正好让箱底落在 0.35 的台面上（20261015-000513 已验证可达）。若将来启用
+    // grasp_z_bias（把夹持点上移），这里要同步加同样的量，否则箱底会扎进台面。
+    place_tool_z_ = declare_parameter("place_tool_z", 0.35);
+    place_transit_lift_ = declare_parameter("place_transit_lift", 0.04);
+    place_retreat_ = declare_parameter("place_retreat", 0.10);
     // M7：接单前先走到非奇点的准备姿态（SRDF group_state），消除零位奇异导致的首次规划失败
     home_state_ = declare_parameter("home_state", std::string("ready"));
     home_on_first_goal_ = declare_parameter("home_on_first_goal", true);
@@ -492,24 +516,6 @@ private:
 
     GoToReadyPose(goal_handle);
 
-    // M8：放置动作 = 只张开夹爪。为什么要放进这个动作而不是让调度层直接发夹爪话题：
-    // 夹爪的驱动、闭环确认与错误码都属于 manipulation 层，调度层不该绕过它去碰硬件话题。
-    if (goal->release_only) {
-      ReportState(goal_handle, "RELEASE", 0.5F);
-      if (!CommandGripper(open_position_)) {
-        result->error_code = GraspBox::Result::ERROR_HARDWARE;
-        result->message = "放置失败：" + last_gripper_error_;
-        goal_handle->abort(result);
-        return;
-      }
-      result->success = true;
-      result->error_code = GraspBox::Result::ERROR_NONE;
-      result->message = "已张开夹爪（放置完成）";
-      ReportState(goal_handle, "DONE", 1.0F);
-      goal_handle->succeed(result);
-      return;
-    }
-
     // 等 MoveGroupInterface 构造完成（最多 30 s）。构造要等 TF 与规划场景就绪，而调用方
     // 可能在服务刚出现时就发目标 —— M6 全量验收实测因"规划组尚未初始化"被拒过一次。
     for (int waited = 0; waited < 300 && rclcpp::ok() && move_group_ == nullptr; ++waited) {
@@ -520,6 +526,81 @@ private:
       result->message = "规划组 30 s 内仍未初始化（MoveIt 未就绪）";
       RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
       goal_handle->abort(result);
+      return;
+    }
+
+    // M8 最后一步：放置 = 把箱子送到台面上方再松手。
+    // 原实现只张开夹爪 —— 等于在持箱高度自由落体：M8 实测箱子从 0.45 m 掉到地上并侧翻
+    // （Gazebo 真值 z=0.100、roll=1.5708），而验收判据只看"位移 > 0.5 m"，于是全程 PASS。
+    // 这是被真值抓出来的假通过，所以放置必须变成真正的伸臂动作。
+    if (goal->release_only) {
+      geometry_msgs::msg::PoseStamped place_target;
+      bool placed = false;
+      if (!has_carry_pose_) {
+        // 没抓过东西（或从未成功抬起）：退化为原来的"只松手"，但要说清楚，别让调用方
+        // 以为箱子被放到了台面上。
+        RCLCPP_WARN(get_logger(),
+          "release_only 收到，但没有载箱位姿记录，退化为原地松手（箱子会从当前高度落下）");
+      } else {
+        place_target = last_carry_pose_;
+        place_target.header.stamp = now();
+        // 位置换成参数给定的落点；朝向保留抓取时的载箱朝向（箱子被侧面夹住，
+        // 工具朝向即箱体姿态，凭空换朝向等于在空中翻箱）。
+        place_target.pose.position.x = place_forward_;
+        place_target.pose.position.y = place_lateral_;
+        place_target.pose.position.z = place_tool_z_;
+
+        // 分两段走：先抬到台面上方（转场），再下放到落点。一段直插在靠近台子时
+        // 会把箱子蹭着台沿推进去。
+        ReportState(goal_handle, "PLACE_TRANSIT", 0.5F);
+        const auto transit_result = MoveTo(OffsetWorldZ(place_target, place_transit_lift_),
+          "放置转场");
+        if (transit_result != moveit::core::MoveItErrorCode::SUCCESS) {
+          result->error_code = MapErrorCode(transit_result.val,
+            GraspBox::Result::ERROR_PLACE_FAILED);
+          result->message = "放置失败：无法抬到台面上方（转场规划失败）";
+          RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
+          goal_handle->abort(result);
+          return;
+        }
+
+        ReportState(goal_handle, "PLACE_LOWER", 0.65F);
+        const auto lower_result = MoveTo(place_target, "放置就位");
+        if (lower_result != moveit::core::MoveItErrorCode::SUCCESS) {
+          result->error_code = MapErrorCode(lower_result.val,
+            GraspBox::Result::ERROR_PLACE_FAILED);
+          result->message = "放置失败：无法下放到台面（台面过高或落点不可达）";
+          RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
+          goal_handle->abort(result);
+          return;
+        }
+        placed = true;
+      }
+
+      ReportState(goal_handle, "RELEASE", 0.8F);
+      if (!CommandGripper(open_position_)) {
+        result->error_code = GraspBox::Result::ERROR_HARDWARE;
+        result->message = "放置失败：" + last_gripper_error_;
+        goal_handle->abort(result);
+        return;
+      }
+      has_carry_pose_ = false;  // 已松手，记录作废（下一次抓取会重新记录）
+
+      if (placed) {
+        // 松手后沿工具轴后退：指爪还贴着箱体侧壁，直接抬臂会把刚放好的箱子带倒。
+        // 这一步失败不影响"已放置"的结论，所以只告警、不算失败。
+        const auto retreat_result = MoveTo(OffsetAlongTool(place_target, -place_retreat_), "撤离");
+        if (retreat_result != moveit::core::MoveItErrorCode::SUCCESS) {
+          RCLCPP_WARN(get_logger(), "撤离规划失败（放置已完成，继续后续流程）");
+        }
+      }
+
+      result->success = true;
+      result->error_code = GraspBox::Result::ERROR_NONE;
+      result->final_pose = placed ? place_target : goal->grasp_pose;
+      result->message = placed ? "已伸臂把箱子放到台面并松手" : "已张开夹爪（原地放置）";
+      ReportState(goal_handle, "DONE", 1.0F);
+      goal_handle->succeed(result);
       return;
     }
 
@@ -681,6 +762,11 @@ private:
       // （实测：箱子被带出 0.33 m 后落到世界 z=0.15，任务随即失败，且动作还以**空结果** abort）。
       // 松手必须由调用方在到达工位后用 release_only=true 显式请求 —— Task Manager 正是这么做的。
 
+      // 记住载箱位姿：后面的放置（release_only）要复用它 —— 位置会换成台面上方的落点，
+      // 但**朝向必须沿用这里**，因为箱子是被侧面夹住的，工具朝向就是箱体姿态。
+      last_carry_pose_ = lifted;
+      has_carry_pose_ = true;
+
       result->success = true;
       result->error_code = GraspBox::Result::ERROR_NONE;
       result->message = "抓取成功（尝试 " + std::to_string(attempt) + " 次）";
@@ -709,8 +795,18 @@ private:
   double finger_open_gap_{0.34};
   double tool_stand_off_{0.058};
   double approach_retreat_{0.10};
-  double lift_height_{0.08};
+  double lift_height_{0.12};
   double lift_retreat_{0.10};
+  // 放置（M8 最后一步）用。release_only 不再只是"张开夹爪"：要把箱子真的送到台面上方。
+  // 朝向沿用抓取时的载箱位姿 —— 朝向不能凭空造：箱子是被侧面夹住的，工具朝向即箱体姿态，
+  // 换一个朝向等于在空中翻箱。
+  double place_forward_{0.48};
+  double place_lateral_{0.0};
+  double place_tool_z_{0.35};
+  double place_transit_lift_{0.04};
+  double place_retreat_{0.10};
+  bool has_carry_pose_{false};
+  geometry_msgs::msg::PoseStamped last_carry_pose_;
   std::string home_state_{"ready"};
   bool home_on_first_goal_{true};
   bool homed_{false};

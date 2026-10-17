@@ -67,6 +67,10 @@ setsid ros2 launch warehouse_bringup bringup.launch.py \
 SIM_PID=$!
 say "1) 仿真 + 感知已启动（pid=$SIM_PID）"
 
+# 控制器门读这份日志（spawner 的 "Configured and activated" 是硬事实），不走 ros2 CLI：
+# 本机 daemon 坏掉时 CLI 会假失败。详见 lib_ros_checks.sh 的说明。
+export CONTROLLER_LOG="$SIM_LOG"
+
 # 硬门槛：先用 ensure_no_stale_sim 确认没有残留仿真（残留会让 spawner 连到旧
 # controller_manager，控制器起不来），再确认控制器 active 且 /joint_states 在流动。
 # 详见 lib_ros_checks.sh 的说明 —— M7 诊断期间被这个坑连废三轮验收。

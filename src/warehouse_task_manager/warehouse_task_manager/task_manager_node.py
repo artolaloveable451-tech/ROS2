@@ -56,6 +56,9 @@ class TaskManager(Node):
         self.declare_parameter('align_lost_tolerance', 3)
         self.declare_parameter('align_turn_limit_rps', 0.3)
         self.declare_parameter('align_max_jump_m', 1.0)
+        self.declare_parameter('align_yaw_tolerance_rad', 0.05)
+        self.declare_parameter('align_yaw_settle_s', 15.0)
+        self.declare_parameter('align_min_speed_mps', 0.03)
         self.declare_parameter('reacquire_turn_rps', 0.25)
         self.declare_parameter('reacquire_burst_s', 0.6)
         self.declare_parameter('sweep_turn_rps', 0.3)
@@ -63,9 +66,25 @@ class TaskManager(Node):
         self.declare_parameter('nav_timeout_s', 180.0)
         self.declare_parameter('grasp_timeout_s', 240.0)
         self.declare_parameter('detect_attempts', 10)
-        self.declare_parameter('target_max_height_m', 0.45)
+        # 0.45 是**错的初值**：20261014-235007 实测感知会给出 z=0.450 的幽灵候选
+        # (0.200, 0.000, 0.450)（深度落在机械臂自身表面上，离车只有 0.2 m）。判据是严格的
+        # `height > 上限`，于是 0.450 > 0.45 为假 ⇒ 幽灵顺利过关，又因为它比真箱子（x≈0.48）
+        # "更近"而被 min(...) 选中，抓取端对着 0.20 m 处合爪 —— 抓空并把箱子撞下货架。
+        # 取货箱侧面采样高度实测 0.26~0.31 m，顶面坏模态 0.45~0.53 m，0.40 两边都挡得住。
+        self.declare_parameter('target_max_height_m', 0.40)
+        self.declare_parameter('target_min_distance_m', 0.30)
+        # 抓取点相对采样点的抬升量。**实测默认必须为 0**：无偏置（z≈0.288）是唯一抓稳过的
+        # 配置（20261015-000513 实测 0.3057 m、62.6 N）；抬到箱体中线（0.09）反而三次都
+        # 只停在 0.2840、出力 0.00，并把箱子推下货架（20261017-184539）。保留该旋钮供
+        # 后续实验（例如配合更窄的托盘或托盘面以上夹持）。
+        self.declare_parameter('grasp_z_bias', 0.0)
         self.declare_parameter('queue_capacity', 3)
         self.declare_parameter('nav_goal_tolerance_m', 0.15)
+        # 到站后的"贴台"闭环：Nav2 的 xy 容差会留下最多 0.25 m 空档，而机械臂前伸固定
+        # 0.48 m，只能靠底盘把车心补进台面近沿前那条窄可用带（见 _creep_to_table）。
+        self.declare_parameter('place_approach_y_m', 1.52)
+        self.declare_parameter('place_approach_speed_mps', 0.06)
+        self.declare_parameter('place_approach_timeout_s', 15.0)
         self.declare_parameter('shelf_poses', [
             'A3,4.8,-0.58,-1.5708',
             'packing_station,1.6,1.6,1.5708',
@@ -80,6 +99,10 @@ class TaskManager(Node):
         self.align_lost_tolerance = int(self.get_parameter('align_lost_tolerance').value)
         self.align_turn_limit_rps = float(self.get_parameter('align_turn_limit_rps').value)
         self.align_max_jump_m = float(self.get_parameter('align_max_jump_m').value)
+        self.align_yaw_tolerance_rad = float(
+            self.get_parameter('align_yaw_tolerance_rad').value)
+        self.align_yaw_settle_s = float(self.get_parameter('align_yaw_settle_s').value)
+        self.align_min_speed_mps = float(self.get_parameter('align_min_speed_mps').value)
         self.reacquire_turn_rps = float(self.get_parameter('reacquire_turn_rps').value)
         self.reacquire_burst_s = float(self.get_parameter('reacquire_burst_s').value)
         self.sweep_turn_rps = float(self.get_parameter('sweep_turn_rps').value)
@@ -88,8 +111,15 @@ class TaskManager(Node):
         self.grasp_timeout_s = float(self.get_parameter('grasp_timeout_s').value)
         self.detect_attempts = int(self.get_parameter('detect_attempts').value)
         self.target_max_height_m = float(self.get_parameter('target_max_height_m').value)
+        self.target_min_distance_m = float(self.get_parameter('target_min_distance_m').value)
+        self.grasp_z_bias = float(self.get_parameter('grasp_z_bias').value)
         self.queue_capacity = int(self.get_parameter('queue_capacity').value)
         self.nav_goal_tolerance_m = float(self.get_parameter('nav_goal_tolerance_m').value)
+        self.place_approach_y_m = float(self.get_parameter('place_approach_y_m').value)
+        self.place_approach_speed_mps = float(
+            self.get_parameter('place_approach_speed_mps').value)
+        self.place_approach_timeout_s = float(
+            self.get_parameter('place_approach_timeout_s').value)
         self.poses = self._parse_poses(self.get_parameter('shelf_poses').value)
 
         self.lock = threading.Lock()
@@ -382,6 +412,16 @@ class TaskManager(Node):
             task['detail'] = (f'{task["box_label"]} 候选高度 {height:.3f} m 超过上限 '
                               f'{self.target_max_height_m:.2f} m（多半是货架上层的同类箱）')
             return False, None
+        # 近场幽灵必须挡掉：20261014-235007 实测候选列表里出现过 (0.200, 0.000, 0.450) ——
+        # 深度采到了机械臂/夹爪自身表面，于是投影出"离车 0.2 m 的箱子"。它比真箱子更近，
+        # 会被上面那个 min(...) 选中，抓取端就在半空中合爪（抓空）并把真箱子撞下去。
+        # 取货箱永远不可能比站距（0.47 m）近这么多，0.30 m 的下限留足余量。
+        reach = math.hypot(float(best.pose.pose.position.x),
+                           float(best.pose.pose.position.y))
+        if reach < self.target_min_distance_m:
+            task['detail'] = (f'{task["box_label"]} 候选距离 {reach:.3f} m 小于下限 '
+                              f'{self.target_min_distance_m:.2f} m（自身结构反光/遮挡造成的幽灵）')
+            return False, None
         return True, best
 
     # ------------------------------------------------------------------ 视觉伺服
@@ -410,12 +450,52 @@ class TaskManager(Node):
         stable.pose.position.z = sorted(item.pose.position.z for item in poses)[middle]
         return stable
 
-    def _align(self, task) -> bool:
-        """用感知给出的目标距离做闭环微调，把站距收敛到 stand_off_m ± 容差."""
+    def _settle_yaw(self, task, goal_yaw, deadline=None) -> None:
+        """
+        把车体绝对方位角摆正到货架目标 yaw（尽力而为，不判失败）.
+
+        为什么视觉伺服不够（20261014-224845 那轮 M8 的实测结论）：伺服只把箱子对到心轴，
+        车身朝向可以仍然偏 12°（真值 yaw -77.7°，目标 -90°），这时两指连线相对箱侧面是斜的,
+        指爪先撞箱子前角 —— 现场表现就是"全开位已经带 18.9 N 接触力、闭合 15 s 零行程
+        （error_code=8）"。同一套抓取代码在 M6（出生姿态就是 -90°）夹到开口 0.300 m / 62 N
+        并把箱子抬离台面 0.120 m。
+        """
+        stop_at = time.monotonic() + self.align_yaw_settle_s
+        if deadline is not None:
+            # 两遍收敛时第二遍摆正只能用整个对准预算的剩余时间，不能各给 15 s 把预算吃光。
+            stop_at = min(stop_at, deadline)
+        while time.monotonic() < stop_at and not task['cancel']:
+            pose = self._robot_pose()
+            if pose is None:
+                self.get_logger().warn('摆正姿态：TF 未就绪，跳过这一步')
+                return
+            error = math.atan2(math.sin(goal_yaw - pose[2]), math.cos(goal_yaw - pose[2]))
+            if abs(error) <= self.align_yaw_tolerance_rad:
+                self.get_logger().info(
+                    f'姿态已摆正：yaw {pose[2]:+.3f} rad（目标 {goal_yaw:+.3f}），'
+                    f'残差 {error:+.3f} rad（容差 {self.align_yaw_tolerance_rad} rad）')
+                return
+            turn = max(-self.align_turn_limit_rps, min(self.align_turn_limit_rps, error))
+            self.get_logger().info(
+                f'摆正姿态：yaw {pose[2]:+.3f} -> 目标 {goal_yaw:+.3f}（差 {error:+.3f} rad），'
+                f'转弯 {turn:+.3f} rad/s 持续 0.4s')
+            self._drive(0.0, turn, 0.4)
+            time.sleep(0.2)
+        self.get_logger().warn(
+            f'摆正姿态未在 {self.align_yaw_settle_s:.0f}s 内收敛，继续用视觉伺服对准')
+
+    def _align(self, task, goal_pose=None) -> bool:
+        """先摆正车身姿态，再用感知给出的距离/横向做闭环微调，收敛到 stand_off_m ± 容差."""
         deadline = time.monotonic() + self.align_timeout_s
         lost = 0
         last_x = None
         last_turn_sign = 1.0
+        # 只摆正一次：伺服的转向是把箱子对到车体心轴，转向量与"车体离箱子中线的横向距离"
+        # 是同一个自由度 —— 再摆正一次必然把刚对中的箱子又推偏（0.47 m × 0.05 rad = 23 mm，
+        # 超过全开位留给箱侧的单边间隙 20 mm）。抓取姿态由感知按 base_link 反算，姿态偏差
+        # 由机械臂承担，所以这里的优先级是"箱子必须在心轴上"。
+        if goal_pose is not None:
+            self._settle_yaw(task, goal_pose[2], deadline)
         while time.monotonic() < deadline and not task['cancel']:
             stable = self._stable_detect(task, samples=9)
             if stable is None:
@@ -442,32 +522,93 @@ class TaskManager(Node):
                 time.sleep(0.3)
                 continue
             error = position.x - self.stand_off_m
-            # 判定必须**同时**看距离与横向居中：只看距离时，箱子偏在心轴外 0.10 m 也会判"对准完成"，
-            # 夹爪合拢时一侧手指落在箱外、另一侧把箱子推走 —— 实测症状就是"净开口到了空夹位置"。
-            if (abs(error) <= self.align_tolerance_m
-                    and abs(position.y) <= self.align_lateral_tolerance_m):
-                self.get_logger().info(
-                    f'对准完成：目标距离 {position.x:.3f} m（目标 {self.stand_off_m} m）、'
-                    f'横向 {position.y:+.3f} m（容差 {self.align_lateral_tolerance_m} m）')
-                return True
-            speed = math.copysign(min(abs(error) * 0.5, self.align_speed_mps), error)
+            # 横向**必须**伺服到 0：夹爪开口 0.34 m 而箱子宽 0.30 m，单边只有 20 mm 余量。
+            # 20261014-235007 用 Gazebo 真值反算的横向是 +0.053 m（感知读 +0.046 m，两者只差
+            # 7 mm）⇒ 车身确实停偏了 46 mm，指爪中线跟着偏出箱心 46 mm：一侧指面扫到货架
+            # 结构 / 箱子棱，另一侧空握，最终"抓空"并把箱子撞下货架（真值 4.473 -1.231 0.150
+            # 立正度 -0.000）。M6 台架能一次夹住（success=True attempts=1）正是因为那里横向
+            # 恰好是 0.000 m。转向量与横向偏移本来就是同一个自由度：把车身转
+            # atan2(y, x) 恰好把箱子对回车体心轴。抓取姿态已改成与车体对齐
+            # （depth_projector.grasp_orientation），所以转向不再带来"指爪平面跟着拧"的副作用。
             yaw_error = math.atan2(position.y, max(position.x, 1e-3))
-            # 符号必须把目标拉回画面中心：目标在左（base_link 的 y>0）时车体要**逆时针**转，
-            # 而 +angular.z 就是 CCW（已由 tools/wsl_motion_probe.sh 实测确认）。
-            # 原来写成 -yaw_error 是**反的**：实测越修越偏，目标滑出视野后只剩 2.3 m 外
-            # 另一个蓝箱可见，任务最终以 FAILED 结束。
-            turn = max(-self.align_turn_limit_rps, min(self.align_turn_limit_rps, yaw_error))
-            if abs(turn) > 1e-3:
-                last_turn_sign = math.copysign(1.0, turn)
-            burst_s = min(abs(error) / self.align_speed_mps, 1.5)
+            if abs(error) <= self.align_tolerance_m and \
+                    abs(position.y) <= self.align_lateral_tolerance_m:
+                self.get_logger().info(
+                    f'对准完成：目标距离 {position.x:.3f} m（目标 {self.stand_off_m} m，'
+                    f'容差 {self.align_tolerance_m} m）、横向 {position.y:+.3f} m'
+                    f'（容差 {self.align_lateral_tolerance_m} m，指爪中线对准箱心）')
+                return True
+            # 速度必须有地板：纯比例律在误差 1 cm 时只给 0.005 m/s，配上 0.19 s 的 burst
+            # 实测一轮只挪 1 mm，45 s 都进不了 0.008 m 的容差（20261014-230636 卡在 0.480 m，
+            # 最后以“对准超时”FAILED）。burst 按地板速度折算，保证这一轮能走完这段距离。
+            magnitude = min(max(abs(error) * 0.5, self.align_min_speed_mps),
+                            self.align_speed_mps)
+            speed = math.copysign(magnitude, error)
+            # +angular.z 是 CCW（tools/wsl_motion_probe.sh 实测）：目标在左（y>0）就逆时针转，
+            # 把箱子转回车体心轴。同时记下"目标在哪一侧"，供丢失目标时按同方向回扫。
+            if abs(position.y) > 1e-3:
+                last_turn_sign = math.copysign(1.0, position.y)
+            turn = max(-self.align_turn_limit_rps,
+                       min(self.align_turn_limit_rps, yaw_error))
+            # burst 必须同时覆盖"走完这段距离"和"转完这段横向弧长"：只按距离算时，距离一收敛
+            # burst 就掉到 0.01~0.05 s，转向根本得不到作用时间（0.5° 都转不到），横向永远不动
+            # （20261014-231324 卡在横向 ±0.012 m 直到 60 s 超时）。下限 0.3 s 是因为实测原地
+            # 转向有效速率约 0.087 rad/s（指令 0.3 只兑现 ~29%），0.3 s ≈ 1.5°，在 0.48 m 处
+            # 折合 12 mm，正好是容差量级；上限 1.0 s 防止一次转过头来回振荡。
+            arc_m = max(abs(error), abs(yaw_error) * position.x)
+            burst_s = min(max(arc_m / self.align_min_speed_mps, 0.3), 1.0)
             self.get_logger().info(
-                f'对准：距离 {position.x:.3f} m（差 {error:+.3f} m）前进 {speed:+.3f} m/s '
-                f'持续 {burst_s:.2f}s，偏航修正 {turn:+.3f} rad/s')
+                f'对准：距离 {position.x:.3f} m（差 {error:+.3f} m）横向 {position.y:+.3f} m，'
+                f'前进 {speed:+.3f} m/s、转向 {turn:+.3f} rad/s 持续 {burst_s:.2f}s')
             self._drive(speed, turn, burst_s)
             last_x = position.x
             time.sleep(0.5)
         task['detail'] = f'对准超时（{self.align_timeout_s:.0f}s 内未收敛到 {self.stand_off_m} m）'
         return False
+
+    def _robot_pose(self):
+        """机器人在 map 系的 (x, y, yaw)；TF 未就绪时返回 None."""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                'map', 'base_footprint', rclpy.time.Time())
+        except Exception:                              # noqa: BLE001 - TF 未就绪是常态
+            return None
+        translation = transform.transform.translation
+        rotation = transform.transform.rotation
+        yaw = math.atan2(2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
+                         1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z))
+        return (translation.x, translation.y, yaw)
+
+    def _creep_to_table(self, task) -> None:
+        """
+        到站后沿朝向贴台一段，补上 Nav2 到位容差留下的空档，机械臂自己补不上.
+
+        几何账（`tools/place_reach_probe.py` + M8 实测）：落点 y = 车心 y + 前伸 0.48 m，
+        台面近沿 y=1.80 m，箱心要越过 1.90 m 才站得住 ⇒ 车心至少 1.42 m；实测 Nav2 在
+        `xy_goal_tolerance` 0.25 m 下停在 1.116 m，落点 1.62 m —— 箱子直立掉在台前地上。
+        目标 1.52 m 给落点留 0.10 m 余量；车体外廓半径约 0.18 m，贴到 1.52 m 时前缘
+        （1.70 m）仍在台面近沿之外，不会撞台子；载箱高度在台面之上约 6 cm，见
+        `lift_height` 的注释。
+        """
+        pose = self._robot_pose()
+        deadline = time.monotonic() + self.place_approach_timeout_s
+        while pose is not None and pose[1] < self.place_approach_y_m \
+                and time.monotonic() < deadline and rclpy.ok():
+            remaining = self.place_approach_y_m - pose[1]
+            burst_s = min(remaining / self.place_approach_speed_mps, 1.0)
+            self.get_logger().info(
+                f'贴台：车心 y={pose[1]:.3f} m（目标 {self.place_approach_y_m:.2f} m），'
+                f'前进 {self.place_approach_speed_mps * burst_s:.3f} m')
+            self._drive(self.place_approach_speed_mps, 0.0, burst_s)
+            time.sleep(0.3)
+            pose = self._robot_pose()
+        if pose is None:
+            self.get_logger().warn('贴台：拿不到 map→base_footprint，跳过（放置仍会尝试）')
+        elif pose[1] < self.place_approach_y_m:
+            self.get_logger().warn(
+                f'贴台未达目标：车心 y={pose[1]:.3f} m < {self.place_approach_y_m:.2f} m')
+        else:
+            self.get_logger().info(f'贴台到位：车心 y={pose[1]:.3f} m')
 
     def _drive(self, linear, angular, seconds) -> None:
         command = Twist()
@@ -538,7 +679,7 @@ class TaskManager(Node):
             return
 
         self._set_state(STATE_ALIGNING, '视觉伺服对准站距', 0.4)
-        if not self._align(task):
+        if not self._align(task, self.poses[task['source_shelf']]):
             return self._fail(task, TaskState.ERROR_NAV_FAILED, task.get('detail', '对准失败'))
         if self._cancelled(task):
             return
@@ -546,6 +687,13 @@ class TaskManager(Node):
         self._set_state(STATE_GRASPING, '抓取', 0.55)
         stable = self._stable_detect(task, samples=9, spacing_s=0.25)
         pose = stable if stable is not None else detection.pose
+        # 这里刻意**不改**采样高度：20261017 的对照实验表明抬到箱体中线（+0.09）反而
+        # 三次抓空并把箱子推下货架，而无偏置的原始采样（z≈0.288）抓到过 62.6 N 的真夹持。
+        # 需要实验时用 grasp_z_bias 旋钮，默认为 0。
+        if abs(self.grasp_z_bias) > 1e-6:
+            pose.pose.position.z += self.grasp_z_bias
+            self.get_logger().info(
+                f'抓取点抬高 {self.grasp_z_bias:.3f} m：z -> {pose.pose.position.z:.3f}')
         if not self._call_grasp(task, pose=pose):
             return self._fail(task, TaskState.ERROR_GRASP_FAILED, task.get('detail', '抓取失败'))
         if self._cancelled(task):
@@ -567,6 +715,7 @@ class TaskManager(Node):
             self._set_state(STATE_NAV_TO_STATION, f'送往 {task["dest_station"]}', 0.75)
             if not self._send_navigation(task, self.poses[task['dest_station']]):
                 return self._fail(task, TaskState.ERROR_NAV_FAILED, '送达点导航失败')
+            self._creep_to_table(task)
             self._set_state(STATE_PLACING, '放置', 0.9)
             if not self._call_grasp(task, release_only=True):
                 return self._fail(task, TaskState.ERROR_PLACE_FAILED, task.get('detail', '放置失败'))
