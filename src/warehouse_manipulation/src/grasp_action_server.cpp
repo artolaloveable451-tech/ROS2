@@ -64,10 +64,19 @@ public:
     // （工具 Z 取车体正前方），斜角只剩摆正残差 ≤2.9°，对角投影 0.310 m，0.34 够用。
     finger_open_gap_ = declare_parameter("finger_open_gap", 0.34);
     tool_stand_off_ = declare_parameter("tool_stand_off", 0.058);
+    // 抓取点的竖直补偿。相机装在 0.29 m 高处、俯视箱子侧面，采到的"可见表面中心"实测落在
+    // 箱子**下沿**（台架 20261017-22:19 实测 z≈0.286，而箱子占 0.30~0.45）。抬高确实能让
+    // 夹持出力从 0~3 N 提到 60~120 N（开口停在 0.2999~0.3000），但**抬起规划随即稳定失败**
+    // MoveIt 码 -27：+0.035 与 +0.02、lift_retreat 0.10 与 0.18 全试过，四次台架全部
+    // 三次尝试都报 -27，与相机位置无关（退到 x≈0.16 仍失败）。故默认回 0：这是 20261017-223051
+    // 三条物证全 PASS 时的配置。抬高端口与现象都记在这里，后续从"抬起轨迹/规划场景"方向查。
+    grasp_z_offset_ = declare_parameter("grasp_z_offset", 0.0);
     approach_retreat_ = declare_parameter("approach_retreat", 0.10);
     // 抬起高度 0.12（原 0.08）：到站后底盘还要"贴台"前顶约 0.3 m 才够得着台面，载箱时
     // 箱底只比台面顶高 2 cm，指尖容易刮到台沿；抬到 0.12 后箱底约高 6 cm。
     lift_height_ = declare_parameter("lift_height", 0.12);
+    // 抬起前的后退量 0.10。曾试 0.18 想绕开相机，但抬高抓取点时四次台架仍稳定 -27，与
+    // 相机无关，故回退；真因待从抬起轨迹/规划场景方向查。
     lift_retreat_ = declare_parameter("lift_retreat", 0.10);
     // 放置动作（release_only）的落点，base_link 下。数值由 tools/place_reach_probe.py 定：
     // 机器人被 nav2 的 robot_radius 0.40 m 挡在台面近边 (y=1.80) 之前，箱子沿进给方向
@@ -553,7 +562,10 @@ private:
         // 分两段走：先抬到台面上方（转场），再下放到落点。一段直插在靠近台子时
         // 会把箱子蹭着台沿推进去。
         ReportState(goal_handle, "PLACE_TRANSIT", 0.5F);
-        const auto transit_result = MoveTo(OffsetWorldZ(place_target, place_transit_lift_),
+        // place_target 已在最大前伸位，此处再垂直抬高 place_transit_lift 会越过可达工作空间
+        // 边界：规划直接失败（MoveIt 实测返回 -2），表现为箱子举在台面上方却始终没有松手。
+        // 改为沿工具轴后退 place_retreat —— 该方向必然可达，语义仍是先退到台面上方再下放。
+        const auto transit_result = MoveTo(OffsetAlongTool(place_target, -place_retreat_),
           "放置转场");
         if (transit_result != moveit::core::MoveItErrorCode::SUCCESS) {
           result->error_code = MapErrorCode(transit_result.val,
@@ -661,7 +673,11 @@ private:
 
       // 感知给的位姿是**箱子可见表面中心**。工具位姿 = 从该点沿接近方向退 tool_stand_off_，
       // 退到"掌板前端面刚好贴在箱子近端面外、指还探进去约 3 cm"的位置。
-      const auto tool_pose = OffsetAlongTool(target_pose, -tool_stand_off_);
+      // 再沿世界 Z 抬 grasp_z_offset_ 补到箱体中线：感知采到的是箱子下沿，直接用会把
+      // 指爪指到箱子底下。默认 0（抬高会让抬起规划稳定 -27，见参数声明处的实测记录）。
+      // 放在这里而不是循环外，重定位改过 target_pose 后依然生效。
+      const auto grasp_center = OffsetWorldZ(target_pose, grasp_z_offset_);
+      const auto tool_pose = OffsetAlongTool(grasp_center, -tool_stand_off_);
       const auto pre_grasp = OffsetAlongTool(tool_pose, -approach_retreat_);
       ReportState(goal_handle, "PRE_GRASP", 0.25F);
       const auto pre_grasp_result = MoveTo(pre_grasp, "预抓取");
@@ -794,6 +810,7 @@ private:
   double closed_position_{0.056};
   double finger_open_gap_{0.34};
   double tool_stand_off_{0.058};
+  double grasp_z_offset_{0.0};
   double approach_retreat_{0.10};
   double lift_height_{0.12};
   double lift_retreat_{0.10};

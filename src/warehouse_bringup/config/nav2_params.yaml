@@ -161,11 +161,13 @@ controller_server:
       debug_trajectory_details: true
       min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.5
+      # 抱箱行驶时机箱只有每侧 4~6 mm 间隙，速度减半降低转向/加速时把箱子从指面甩出去的概率
+      # （20261017-201412 实测：夹持 59.98 N，开车途中箱子滑脱）。代价是单程慢一倍。
+      max_vel_x: 0.25
       max_vel_y: 0.0
       max_vel_theta: 1.0
       min_speed_xy: 0.0
-      max_speed_xy: 0.5
+      max_speed_xy: 0.25
       min_speed_theta: 0.0
       acc_lim_x: 2.5
       acc_lim_y: 0.0

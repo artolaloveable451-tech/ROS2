@@ -154,20 +154,42 @@ TOTE_BEFORE=$(tote_pose)
 say "   任务前 tote_picking 世界坐标 = ${TOTE_BEFORE:-（查询失败）}"
 
 # Nav2 两阶段
-setsid ros2 launch warehouse_bringup nav2.launch.py use_sim_time:=true stage:=localization \
-  > "$EVID/task-nav2-loc-$TS.log" 2>&1 &
-LOC_PID=$!
+start_localization() {
+  setsid ros2 launch warehouse_bringup nav2.launch.py use_sim_time:=true stage:=localization \
+    > "$EVID/task-nav2-loc-$TS.log" 2>&1 &
+  LOC_PID=$!
+}
+# 本地化必须真的 active 才谈得上导航。20261017-215640 那轮 AMCL 只打印到 "Creating"、
+# lifecycle_manager 卡在 bringup，旧实现把这条检查当"信息性"（40 s 后照旧往下走），
+# 于是把环境问题记成了任务失败：任务 0.2 s 就吃了一个"取货点导航失败"。
+# 判据只用 /amcl 的生命周期状态：本地化日志里 "Managed nodes are active" 与它同时出现，
+# 而 map->odom 变换要等 AMCL 激活后才有，用 tf2_echo 判会在激活前白等（实测每轮 6 s 超时，
+# 201412 那轮"就绪=0"就是这么来的）。
+# 30 次 x 2 s 不成，就整段重启一次本地化；两次都不行判"本轮实验无效"。
+map_ready() {
+  ros2 lifecycle get /amcl 2>/dev/null | grep -q active
+}
+LOC_PID=
 MAP_READY=0
-# 这条只是**信息性**的（不为 0 也不 FAIL）：每轮 `tf2_echo` 在拿不到变换时要等满
-# 超时，60 轮就是 8 分钟白等 —— 真正的就绪判据是后面 /navigate_to_pose 的等待。
-for _ in $(seq 1 20); do
+for LOC_TRY in 1 2; do
+  start_localization
+  for _ in $(seq 1 30); do
+    sleep 2
+    if map_ready; then MAP_READY=1; break; fi
+  done
+  if [ "$MAP_READY" -eq 1 ]; then break; fi
+  say "   本地化第 $LOC_TRY 次未 active，重启 nav2 本地化段"
+  kill -INT "$LOC_PID" 2>/dev/null
+  sleep 3
+  kill -9 "$LOC_PID" 2>/dev/null
   sleep 2
-  if timeout 6 ros2 run tf2_ros tf2_echo map odom 2>/dev/null | grep -q Translation; then
-    MAP_READY=1
-    break
-  fi
 done
 say "2) 本地化就绪=$MAP_READY"
+if [ "$MAP_READY" -ne 1 ]; then
+  say "FAIL 本地化未 active —— 本轮实验无效"
+  cleanup_all
+  exit 1
+fi
 setsid ros2 launch warehouse_bringup nav2.launch.py use_sim_time:=true stage:=navigation \
   > "$EVID/task-nav2-nav-$TS.log" 2>&1 &
 NAV_PID=$!
@@ -180,6 +202,26 @@ for _ in $(seq 1 60); do
   if timeout 30 python3 "$WS/tools/endpoint_check.py" action /navigate_to_pose 5 \
       >/dev/null 2>&1; then break; fi
 done
+
+# 端点存在 ≠ 生命周期已 active：bt_navigator 节点已经在图里、但 controller_server 还在
+# configuring 时，NavigateToPose 会被**立刻拒绝**（20261017-185921 演示轮就是这么失败的：
+# 任务提交后 0.2 s 就报"取货点导航失败"，而 nav2 日志显示生命周期当时还没走完）。
+NAV_ACTIVE=0
+for _ in $(seq 1 60); do
+  CONTROLLER_STATE=$(timeout 10 ros2 lifecycle get /controller_server 2>/dev/null)
+  NAVIGATOR_STATE=$(timeout 10 ros2 lifecycle get /bt_navigator 2>/dev/null)
+  case "$CONTROLLER_STATE" in
+    *active*) case "$NAVIGATOR_STATE" in *active*) NAV_ACTIVE=1 ;; esac ;;
+  esac
+  if [ "$NAV_ACTIVE" -eq 1 ]; then break; fi
+  sleep 2
+done
+say "3) 导航生命周期 active=$NAV_ACTIVE（controller_server / bt_navigator）"
+if [ "$NAV_ACTIVE" -ne 1 ]; then
+  say "FAIL  导航生命周期未 active —— 本轮实验无效"
+  cleanup_all
+  exit 1
+fi
 
 # 三个前提都改用 tools/endpoint_check.py（DDS 图 + ActionClient），不走 ros2 daemon：
 # 本机 daemon 会坏，`ros2 service list` / `ros2 action info` 会给假阴性 —— M8 复验时
@@ -210,7 +252,7 @@ fi
 say "   前提条件满足: 相机出图且 /perception/detections 在流动"
 
 say ""
-say "3) 提交一条 WMS 指令（这是本轮唯一的人工输入）"
+say "4) 提交一条 WMS 指令（这是本轮唯一的人工输入）"
 # 后台跑任务，同时盯状态：一旦进入 SEARCHING（或失败），立刻**抓现场** ——
 # 相机画面 + AMCL 认为的位姿。上一轮只读日志，追了一轮也没判断出"相机到底看到了什么"。
 timeout 600 python3 "$WS/tools/task_check.py" \
@@ -256,6 +298,38 @@ TOTE_TRUTH=$(tote_truth)
 say "   任务后 tote_picking 世界坐标 = ${TOTE_AFTER:-（查询失败）}"
 say "   任务后 tote_picking 真值 x y z 立正度 = ${TOTE_TRUTH:-（查询失败）}"
 
+# 物证二的**前置检查**：箱子到没到台面，还得看它有没有真的脱手。
+# 为什么必须加这一条：20261017-190332 实跑里机器人把箱子搬到台子旁边、还夹在夹爪里
+# 悬在台面上方 4 cm（Gazebo 真值 z=0.466、立正度 0.921），旧判据只看箱子位姿，
+# 物证二照样 PASS —— "箱子悬在台面上方"和"箱子放在台面上"在位姿上几乎一模一样，
+# 只有夹爪开口能把这二者分开。读数来自 tools/gripper_state.py（被动只读，不改状态）。
+# 开口分界 0.30 的来历（都是实测）：两指被箱壁顶住时开口 0.3040~0.3057（README 记过
+# 接触确认 0.3008、放置抓取 0.3049）；箱子脱手后指爪收到底或合到空夹位，开口
+# 0.2280~0.2840；两指全开时 0.3400。0.30 卡在 0.2840 与 0.3040 之间：空夹一侧留了
+# 0.0160 余量，而分界偏紧的方向是安全的那一侧 —— 读数偏低只会把"还夹着"判得更肯定，
+# 不会把已经放下的箱子判成还夹着。
+# 这段必须排在 kill 仿真**之前**：它读的是活的 /joint_states，栈一关就再也取不到了。
+GRIPPER_CARRYING=0
+GRIPPER_LINE=$(timeout 20 python3 "$WS/tools/gripper_state.py" 2>/dev/null | tail -1)
+GRIPPER_OPENING=$(printf '%s\n' "$GRIPPER_LINE" | awk '{
+  for (i = 1; i <= NF; i++) {
+    if ($i ~ /^开口=[0-9]+\.[0-9]+$/) { sub(/^开口=/, "", $i); print $i; exit }
+  } }')
+if [ -z "$GRIPPER_OPENING" ]; then
+  # 读数缺失只警告：这是"没测到"，不是"测到没放下"。拿没测到的东西给任务定罪，
+  # 会把"话题断流"误报成"任务失败"—— 而任务本身的判定已经由物证一/三各管一段。
+  say "WARN  夹爪开口读数缺失（最后一行：${GRIPPER_LINE:-（无输出）}）"
+else
+  HOLDING=$(awk -v g="$GRIPPER_OPENING" 'BEGIN{ print (g < 0.30) ? 1 : 0 }')
+  if [ "$HOLDING" -eq 1 ]; then
+    say "FAIL  物证二：任务结束时夹爪仍夹着箱子（开口=${GRIPPER_OPENING}，箱子没有被放下）"
+    FAIL=$((FAIL + 1))
+    GRIPPER_CARRYING=1
+  else
+    say "   夹爪已松开：开口=${GRIPPER_OPENING} ≥ 0.30"
+  fi
+fi
+
 if [ -n "$TOTE_BEFORE" ] && [ -n "$TOTE_AFTER" ]; then
   # 物证一：箱子必须离开取货位（4.8, -1.15）
   MOVED=$(awk -v b="$TOTE_BEFORE" -v a="$TOTE_AFTER" 'BEGIN{
@@ -281,7 +355,12 @@ if [ -n "$TOTE_BEFORE" ] && [ -n "$TOTE_AFTER" ]; then
     ok_pos = (x >= 1.0 && x <= 2.2 && y >= 1.8 && y <= 2.6 && z >= 0.33 && z <= 0.55);
     ok_up  = (up > 0.7);
     print (ok_pos && ok_up) ? 1 : 0 }')
-  if [ "$ON_TABLE" -eq 1 ]; then
+  if [ "$GRIPPER_CARRYING" -eq 1 ]; then
+    # 夹爪还夹着箱子时，位姿**恰好落在**台面框里也不能算"放下"（20261017-190332 就是
+    # 悬在台面上方 4 cm 被判 PASS）。这一笔 FAIL 已由上面的开口检查记过，这里只把物证二
+    # 的结论也标成 FAIL，不再重复 +1 —— 同一次失败记两笔会让"失败项"计数虚高。
+    say "FAIL  物证二：夹爪未松开，箱子没有被放到台面上（真值：${TOTE_TRUTH:-查询失败}）"
+  elif [ "$ON_TABLE" -eq 1 ]; then
     say "PASS  物证二：周转箱端正放在打包台面上（x 1.0~2.2, y 1.8~2.6, z≈0.425, 未侧翻）"
   else
     say "FAIL  物证二：周转箱不在台面上或已侧翻（真值：${TOTE_TRUTH:-查询失败}）"
