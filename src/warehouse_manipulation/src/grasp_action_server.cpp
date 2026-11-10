@@ -115,6 +115,8 @@ public:
     // 会"看起来完全不响应"。15 s 足以跨过实测最长停顿。
     gripper_timeout_s_ = declare_parameter("gripper_timeout_s", 15.0);
     gripper_poll_s_ = declare_parameter("gripper_poll_s", 0.15);
+    gripper_state_timeout_s_ = declare_parameter("gripper_state_timeout_s", 0.5);
+    gripper_warmup_ = declare_parameter("gripper_warmup", true);
     gripper_tolerance_ = declare_parameter("gripper_tolerance", 0.005);
     // M7 力矩反馈判打滑（PDF §8）：effort_limit 与 URDF 里指关节的 effort 上限一致，
     // 用于把 /joint_states 的出力归一化到 0~1（feedback.grip_effort 的约定）
@@ -245,15 +247,24 @@ private:
       finger_left_velocity_ = left_velocity;
       finger_right_velocity_ = right_velocity;
       has_gripper_state_ = true;
+      // 记下收到状态的时刻。has_gripper_state_ 只代表"曾经收到过"，判断"现在还在更新"
+      // 必须看时间戳：M8 残留故障里出现过 15 s 零行程、指速度恒为 0，正是一帧停更的假象。
+      last_gripper_state_time_ = std::chrono::steady_clock::now();
+      has_gripper_state_time_ = true;
     }
+  }
+
+  void PublishGripperPair(double left, double right)
+  {
+    std_msgs::msg::Float64MultiArray command;
+    // 控制器按 joints 顺序接收：先左后右，位置同为正（各自沿 +y 合拢）
+    command.data = {left, right};
+    gripper_publisher_->publish(command);
   }
 
   void PublishGripperOnce(double position)
   {
-    std_msgs::msg::Float64MultiArray command;
-    // 控制器按 joints 顺序接收：先左后右，位置同为正（各自沿 +y 合拢）
-    command.data = {position, position};
-    gripper_publisher_->publish(command);
+    PublishGripperPair(position, position);
   }
 
   void SleepFor(double seconds)
@@ -270,10 +281,146 @@ private:
     const auto deadline = std::chrono::steady_clock::now() +
       std::chrono::duration<double>(gripper_timeout_s_);
     while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
-      if (has_gripper_state_) {
+      if (has_gripper_state_ && GripperStateFresh()) {
         return true;
       }
       SleepFor(gripper_poll_s_);
+    }
+    return false;
+  }
+
+  // 关节状态的"新鲜度"。has_gripper_state_ 只说明收到过状态，不代表此刻还在更新；
+  // 夹爪闭环判定完全依赖实测行程，旧帧会让"零行程"与"抓空"两种判断同时失真。
+  bool GripperStateFresh() const
+  {
+    if (!has_gripper_state_time_) {
+      return false;
+    }
+    const double age = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - last_gripper_state_time_).count();
+    return age <= gripper_state_timeout_s_;
+  }
+
+  // 最新一帧关节状态距今多少秒（-1 表示从未收到）。诊断信息必须带上它，否则
+  // "控制器没驱动"与"状态停更"两种根因在日志上长得一模一样。
+  double GripperStateAge() const
+  {
+    if (!has_gripper_state_time_) {
+      return -1.0;
+    }
+    return std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - last_gripper_state_time_).count();
+  }
+
+  // 抓取前预热夹爪：先压到半行程、再全开，确认两指都能被驱动。
+  // 为什么要在真动作之前做：M8 里夹爪"偶发无响应"（命令 0.056、15 s 零行程）时有时无，
+  // 等到 CLOSE 阶段才发现，代价是白等 15 s、箱子被推歪、整轮验收作废。预热只花 1~2 s，
+  // 却能在手臂还没靠近箱子时就把"控制器没接上 / 关节状态停更 / 单指卡死"暴露出来。
+  // 判据按**每根指单独**看：只看两指平均值的话，一根卡死、另一根走满，平均行程照样合格。
+  bool WarmUpGripper()
+  {
+    // 2026-11-10 分指实测（tools/gripper_probe.py）结论：
+    //   · 两指同压 0.028 → 只有左指走满、右指 0 行程；
+    //   · 只给右指下 0.028 → 右指照走；两指同压 0.056 → 两指都走满。
+    // 也就是说右指卡在"组合命令 + 小行程"这一格：静摩擦死区，单指命令能把它捅开。
+    // 因此预热不再靠"换量级碰运气"，而是：组合压 → 卡住的那根单独点动 → 组合复验。
+    // 仍按每根指单独判（平均值会把一根卡死、另一根走满掩盖掉）。
+    const double amplitudes[2] = {0.5 * closed_position_, closed_position_};
+    for (int index = 0; index < 2 && rclcpp::ok(); ++index) {
+      const double amplitude = amplitudes[index];
+      if (!WarmUpStroke(amplitude)) {
+        RCLCPP_WARN(get_logger(), "夹爪预热 %0.4f m：%s", amplitude,
+          last_gripper_error_.c_str());
+        continue;
+      }
+      RCLCPP_INFO(get_logger(),
+        "夹爪预热完成（行程 %0.4f m）：两指均被带动，开口 %0.4f m，状态龄 %0.2f s",
+        amplitude, finger_gap_, GripperStateAge());
+      return true;
+    }
+    if (last_gripper_error_.empty()) {
+      last_gripper_error_ = "预热未能在 2 个量级内完成（控制器未驱动或关节状态停更）";
+    }
+    return false;
+  }
+
+  // 一次完整的"压—验—救—回位"。返回 true 表示两指这一步都被确认带动过。
+  bool WarmUpStroke(double amplitude)
+  {
+    if (!has_gripper_state_ && !WaitForGripperState()) {
+      last_gripper_error_ = "未收到 gripper_left/right_joint 的关节状态（/joint_states 里没有这两路）";
+      return false;
+    }
+    const double before_left = finger_left_;
+    const double before_right = finger_right_;
+    CommandGripper(amplitude);              // 组合命令，成败逐指读数看，不看返回值
+    double moved_left = std::fabs(finger_left_ - before_left);
+    double moved_right = std::fabs(finger_right_ - before_right);
+    bool jogged = false;
+    if (moved_left < gripper_tolerance_) {
+      const double start = finger_left_;
+      JogFinger(true, amplitude);
+      moved_left = std::fabs(finger_left_ - start);
+      jogged = true;
+    }
+    if (moved_right < gripper_tolerance_) {
+      const double start = finger_right_;
+      JogFinger(false, amplitude);
+      moved_right = std::fabs(finger_right_ - start);
+      jogged = true;
+    }
+    const bool ok = moved_left >= gripper_tolerance_ && moved_right >= gripper_tolerance_;
+    if (ok && jogged) {
+      // 复验：点动救回来之后，组合命令下还能不能一起走（否则只是"能单动"）
+      const double again_left = finger_left_;
+      const double again_right = finger_right_;
+      CommandGripper(amplitude);
+      const double combo_left = std::fabs(finger_left_ - again_left);
+      const double combo_right = std::fabs(finger_right_ - again_right);
+      RCLCPP_INFO(get_logger(),
+        "夹爪预热：单指点动补救后复验，组合命令行程 左 %0.4f m / 右 %0.4f m",
+        combo_left, combo_right);
+    }
+    RCLCPP_INFO(get_logger(),
+      "夹爪预热 %0.4f m：组合命令后左 %0.4f m / 右 %0.4f m（阈值 %0.4f，点动补救 %s）",
+      amplitude, moved_left, moved_right, gripper_tolerance_, jogged ? "是" : "否");
+    std::string failure;
+    if (!ok) {
+      failure = "预热时两指行程不对称（左 " + std::to_string(moved_left) +
+        " m，右 " + std::to_string(moved_right) + " m，阈值 " +
+        std::to_string(gripper_tolerance_) + " m）";
+    }
+    CommandGripper(open_position_);          // 无论成败都回全开，不把指留在半程
+    // 回位那次 CommandGripper 会清空 last_gripper_error_，所以失败信息要在它之后写回，
+    // 否则外层只看到一句空消息（2026-11-10 实测过这个坑）。
+    if (!ok) {
+      last_gripper_error_ = failure;
+    }
+    return ok;
+  }
+
+  // 只驱动一根指（另一指回到全开），用来越过静摩擦死区。
+  bool JogFinger(bool left_finger, double amplitude)
+  {
+    const double before = left_finger ? finger_left_ : finger_right_;
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::duration<double>(gripper_timeout_s_);
+    while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
+      if (left_finger) {
+        PublishGripperPair(amplitude, open_position_);
+      } else {
+        PublishGripperPair(open_position_, amplitude);
+      }
+      SleepFor(gripper_poll_s_);
+      if (!GripperStateFresh()) {
+        continue;
+      }
+      const double now = left_finger ? finger_left_ : finger_right_;
+      if (std::fabs(now - before) >= gripper_tolerance_) {
+        RCLCPP_INFO(get_logger(), "夹爪预热：%s指单指点动生效（%0.4f m）",
+          left_finger ? "左" : "右", std::fabs(now - before));
+        return true;
+      }
     }
     return false;
   }
@@ -297,10 +444,24 @@ private:
     int publish_count = 0;
     const auto deadline = std::chrono::steady_clock::now() +
       std::chrono::duration<double>(gripper_timeout_s_);
+    int stale_ticks = 0;
     while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
       PublishGripperOnce(position);
       ++publish_count;
       SleepFor(gripper_poll_s_);
+      // 状态停更时看到的"零行程"是假象（位置冻结在旧帧）。累计 3 个轮询周期仍无新帧就
+      // 提前收手：把 15 s 的静默等待换成约 0.5 s 的快速失败，外层重试才有意义。
+      if (!GripperStateFresh()) {
+        if (++stale_ticks >= 3) {
+          last_gripper_error_ = "命令 " + std::to_string(position) + " 期间关节状态停更 " +
+            std::to_string(GripperStateAge()) + "s（/joint_states 不再更新，已下发 " +
+            std::to_string(publish_count) + " 次）";
+          RCLCPP_ERROR(get_logger(), "%s", last_gripper_error_.c_str());
+          return false;
+        }
+      } else {
+        stale_ticks = 0;
+      }
       const double travelled = 0.5 * (finger_left_ + finger_right_);
       const bool reached = std::fabs(travelled - target) <= gripper_tolerance_;
       const bool responded = std::fabs(travelled - initial) >= gripper_tolerance_;
@@ -311,7 +472,8 @@ private:
     }
     last_gripper_error_ = "命令 " + std::to_string(position) + " 在 " +
       std::to_string(gripper_timeout_s_) + "s 内未产生任何行程（" +
-      (has_gripper_state_ ? "关节状态正常" : "未收到关节状态") + "，实测 left=" +
+      (has_gripper_state_ ? ("关节状态正常，最新一帧 " + std::to_string(GripperStateAge()) +
+      "s 前") : std::string("未收到关节状态")) + "，实测 left=" +
       std::to_string(finger_left_) + " right=" + std::to_string(finger_right_) +
       "，开口=" + std::to_string(finger_gap_) + "，已下发 " +
       std::to_string(publish_count) + " 次，指速度 left=" +
@@ -523,6 +685,20 @@ private:
     result->final_pose = goal->grasp_pose;
     result->error_code = GraspBox::Result::ERROR_NONE;
 
+    // 夹爪预热放在最前面：此时手臂还没靠近箱子，失败也不会碰坏任何东西。
+    // 关掉它（gripper_warmup:=false）只用于 M7 的故障注入实验。
+    if (gripper_warmup_) {
+      ReportState(goal_handle, "GRIPPER_WARMUP", 0.02F);
+      if (!WarmUpGripper()) {
+        // 预热只做**尽力而为**：历史上没有预热也能抓起箱子（0.3057 m / 62 N），
+        // 把一次"确认不出来"当成硬失败，会把偶发抖动放大成整轮验收作废。
+        // 真正的兜底在 CLOSE：闭合无响应时会再预热一次并重下命令。
+        RCLCPP_WARN(get_logger(),
+          "夹爪预热未确认两指都能动（%s）——继续执行，闭合阶段还会再补救一次",
+          last_gripper_error_.c_str());
+      }
+    }
+
     GoToReadyPose(goal_handle);
 
     // 等 MoveGroupInterface 构造完成（最多 30 s）。构造要等 TF 与规划场景就绪，而调用方
@@ -699,13 +875,29 @@ private:
 
       ReportState(goal_handle, "CLOSE", 0.6F);
       if (!CommandGripper(closed_position_)) {
-        // 同上：瞬时无响应交给外层重试，而不是立刻放弃整次抓取
-        result->error_code = GraspBox::Result::ERROR_HARDWARE;
-        result->message = "闭合夹爪失败：" + last_gripper_error_;
-        continue;
+        // 零行程偶发（历史签名：error_code=8 "命令 0.056 在 15 s 内未产生任何行程"）：
+        // 先做一次预热把两指"唤醒"再重下闭合命令。预热本身就是"压一下再全开"，
+        // 正好越过静摩擦死区；仍失败才交给外层重试 / 判硬件故障。
+        RCLCPP_WARN(get_logger(), "闭合夹爪无响应（%s），先预热再重试一次",
+          last_gripper_error_.c_str());
+        if (WarmUpGripper() && CommandGripper(closed_position_)) {
+          RCLCPP_INFO(get_logger(), "预热后重新闭合成功");
+        } else {
+          result->error_code = GraspBox::Result::ERROR_HARDWARE;
+          result->message = "闭合夹爪失败：" + last_gripper_error_;
+          continue;
+        }
       }
 
       ReportState(goal_handle, "VERIFY_GRIP", 0.75F);
+      // 判定前先确认关节状态是新的：旧帧上算出来的开口与出力会把"抓空"读成"夹住"。
+      if (!GripperStateFresh()) {
+        result->error_code = GraspBox::Result::ERROR_HARDWARE;
+        result->message = "夹取判定前关节状态已停更 " + std::to_string(GripperStateAge()) +
+          "s，无法确认开口（/joint_states 不再更新）";
+        RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
+        continue;
+      }
       // 判据用**净开口**而不是"命令减实测"：空夹时净开口应到 finger_open_gap_ - 2*closed_position_，
       // 两指之间夹住东西则开口更大。这样量纲一致，也不受控制器"半程"特性的影响。
       // 旧实现拿命令直接减实测关节值，里面恒定含 50% 的系统偏差 —— 空夹也会报"夹住了"，
@@ -717,8 +909,22 @@ private:
       const double extra_gap = finger_gap_ - expected_gap;
       const double measured = 0.5 * (finger_left_ + finger_right_);
       RCLCPP_INFO(get_logger(),
-        "闭合判定：命令 %.4f，实测开口 %.4f（空夹应为 %.4f），多出 %.4f（阈值 %.4f）",
-        closed_position_, finger_gap_, expected_gap, extra_gap, grip_contact_threshold_);
+        "闭合判定：命令 %.4f，实测开口 %.4f（空夹应为 %.4f），多出 %.4f（阈值 %.4f），"
+        "两指位置 左 %.4f / 右 %.4f",
+        closed_position_, finger_gap_, expected_gap, extra_gap, grip_contact_threshold_,
+        finger_left_, finger_right_);
+      // 单指卡在静摩擦死区时，开口读数会"看起来像夹住了"：左指走满 0.056、右指不动 ⇒
+      // 开口 0.284（= 0.340 - 0.056），正好落在周转箱宽度附近，于是被误判成夹住，
+      // 接着抬升把箱子扫翻。真夹住时两指各走约 0.02，因此这里补一条**逐指**下限。
+      if (!has_gripper_state_ ||
+          finger_left_ < kMinimumFingerTravel || finger_right_ < kMinimumFingerTravel) {
+        result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
+        result->message = "抓空：两指没有同时咬住（左 " + std::to_string(finger_left_) +
+          " m，右 " + std::to_string(finger_right_) + " m，下限 " +
+          std::to_string(kMinimumFingerTravel) + " m）";
+        RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
+        continue;
+      }
       if (!has_gripper_state_ || measured < kMinimumFingerTravel) {
         result->error_code = GraspBox::Result::ERROR_GRIP_SLIP;
         result->message = "夹爪未动作：两指行程几乎为 0（控制器未驱动或关节名不匹配）";
@@ -839,6 +1045,12 @@ private:
   double finger_right_velocity_{0.0};
   double gripper_poll_s_{0.15};
   double gripper_tolerance_{0.005};
+  // 关节状态新鲜度阈值：超过这个时长没有新帧就认为 /joint_states 停更
+  double gripper_state_timeout_s_{0.5};
+  std::chrono::steady_clock::time_point last_gripper_state_time_;
+  bool has_gripper_state_time_{false};
+  // 抓取前是否先预热夹爪（压半程再全开，验证两指分别受控）
+  bool gripper_warmup_{true};
 
   double finger_left_{0.0};
   double finger_right_{0.0};
