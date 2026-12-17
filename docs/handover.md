@@ -237,6 +237,22 @@ Windows 侧镜像改动必须 `powershell -ExecutionPolicy Bypass -File tools\sy
 残留风险：**启动后第一次夹爪动作仍可能只有左指响应**（预热只能发现、不能根治）；
 若真机夹爪出现同样现象，应查该指的命令通道与机械卡滞，而不是改判据。
 
+#### M7 回归修复：预热短超时 + 抓取总预算 + 空夹零行程归类（2026-12-17）
+
+M7 场景 A（抓空）复测时，预热阶段把 180 s 判定窗口耗光：预热每步都用 `gripper_timeout_s`（15 s），
+死区时一次预热 = 2 个量级 ×（组合命令 + 左点动 + 右点动）= **90 s**，一次动作两次预热必超时。
+已落地三处改动（`src/warehouse_manipulation/src/grasp_action_server.cpp`）：
+
+| 改动 | 做法 | 参数 |
+| --- | --- | --- |
+| 预热短超时 | `CommandGripper(position, timeout_s)` 增加形参；预热/点动/回全开全部传 `warmup_timeout_s_`；`JogFinger` 的 deadline 同用该值 | `warmup_timeout_s`（默认 2.5 s） |
+| 抓取总预算 | 从动作开始计时，超过预算不再开新尝试，按当前失败码返回（保证 M7 的"故障有界返回"） | `grasp_budget_s`（默认 120 s，< 180 s 判定窗口） |
+| 空夹零行程归类 | 闭合失败且预热重闭合仍失败时：两指仍停在全开位且无接触力 ⇒ 报 `GRIP_SLIP(3)` "抓空"；否则维持 `HARDWARE(8)` | 复用 `gripper_tolerance` / `min_grip_effort_ratio` |
+
+复测（`evidence/fault-smoke-20261217-223302.log`）：A 场景 `error_code=3 attempts=3 抓空…`、
+B 场景 `success=True attempts=2`、C 场景 `error_code=2 预抓取位姿不可达`，
+`结果: PASS（三个故障场景均为受控失败/自恢复）`。
+
 ## 6. 等你决策的开放项
 
 1. **底盘驱动的归属**（架构文档 D1/B1）：目前 `base_driver_node` 放在 `warehouse_bringup` 包里。

@@ -13,6 +13,7 @@
 # 架构约定：夹爪只由 manipulation 层驱动。放置阶段调 GraspBox 的 release_only 模式，
 # 而不是让调度层直接往 /gripper_controller/commands 发消息。
 
+import copy
 import math
 import threading
 import time
@@ -22,7 +23,7 @@ from geometry_msgs.msg import Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from tf2_ros import Buffer, TransformListener
 
@@ -73,9 +74,8 @@ class TaskManager(Node):
         # 取货箱侧面采样高度实测 0.26~0.31 m，顶面坏模态 0.45~0.53 m，0.40 两边都挡得住。
         self.declare_parameter('target_max_height_m', 0.40)
         self.declare_parameter('target_min_distance_m', 0.30)
-        # 抓取点相对采样点的抬升量。竖直补偿已移入抓取动作服务器的 grasp_z_offset（默认 0.09，
-        # 20261017-22:19 台架实测采到的是箱子下沿 z≈0.286）；这里保持 0 以免叠加两次。
-        # 保留旋钮供后续实验（例如更窄的托盘或托盘面以上夹持）。
+        # 抓取点相对采样点的抬升量。竖直补偿在抓取动作服务器的 grasp_z_offset（默认 0.0）；
+        # 这里保持 0 以免叠加两次。保留旋钮供后续实验（例如更窄的托盘或托盘面以上夹持）。
         self.declare_parameter('grasp_z_bias', 0.0)
         self.declare_parameter('queue_capacity', 3)
         self.declare_parameter('nav_goal_tolerance_m', 0.15)
@@ -443,7 +443,7 @@ class TaskManager(Node):
         if not poses:
             return None
         middle = len(poses) // 2
-        stable = poses[0]
+        stable = copy.deepcopy(poses[0])
         stable.pose.position.x = sorted(item.pose.position.x for item in poses)[middle]
         stable.pose.position.y = sorted(item.pose.position.y for item in poses)[middle]
         stable.pose.position.z = sorted(item.pose.position.z for item in poses)[middle]
@@ -743,6 +743,9 @@ def main(args=None) -> None:
     executor.add_node(node)
     try:
         executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()

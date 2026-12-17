@@ -33,6 +33,43 @@ def median_depth(depth_image: np.ndarray, u: float, v: float, patch: int = 5,
     return float(np.median(valid))
 
 
+def masked_median_depth(depth_image: np.ndarray, mask: np.ndarray,
+                        u: float, v: float, patch: int = 7,
+                        scale: float = 0.001,
+                        min_mask_ratio: float = 0.75) -> float | None:
+    """
+    Robust interior depth: 7x7 mask-gated median with boundary rejection.
+
+    论文实验结论：面内 7x7 中值可将中位误差由 4.7 mm 降至 0.9 mm（p95 13.7 -> 2.6 mm），
+    而边界外像素在任何滤波下都会出现米级深度翻面，因此必须做边缘拒判而非盲目滤波。
+    """
+    if depth_image is None or depth_image.size == 0 or mask is None or mask.size == 0:
+        return None
+    if depth_image.shape[:2] != mask.shape[:2]:
+        return None
+
+    height, width = depth_image.shape[:2]
+    half = patch // 2
+    u_int = int(round(u))
+    v_int = int(round(v))
+    u_min = u_int - half
+    u_max = u_int + half + 1
+    v_min = v_int - half
+    v_max = v_int + half + 1
+    if u_min < 0 or u_max > width or v_min < 0 or v_max > height:
+        return None
+
+    mask_window = mask[v_min:v_max, u_min:u_max] > 0
+    if float(np.mean(mask_window)) < min_mask_ratio:
+        return None
+
+    depth_window = depth_image[v_min:v_max, u_min:u_max].astype(np.float64) * scale
+    valid = depth_window[mask_window & (depth_window > 0.0) & np.isfinite(depth_window)]
+    if valid.size == 0:
+        return None
+    return float(np.median(valid))
+
+
 def effective_depth_scale(encoding: str, configured_scale: float) -> float:
     """Return the raw-to-metre scale for a depth image encoding."""
     # Gazebo 的 rgbd_camera 发布 32FC1（单位就是米），RealSense/多数真机是 16UC1（毫米）。

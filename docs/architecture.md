@@ -83,9 +83,9 @@ QoS 约定：`S` = `rclcpp::SensorDataQoS`（BEST_EFFORT，深度 5）；`R` = R
 | `/camera/color/camera_info` | `sensor_msgs/CameraInfo` | 相机 / 桥接 → perception | S | 内参 |
 | `/perception/detections` | `warehouse_msgs/BoxDetection` | perception → task_manager、rviz | R | 检测连续流（抓取前查询用服务） |
 | `/perception/markers` | `visualization_msgs/MarkerArray` | perception → rviz | R | 可视化：框、位姿轴、文本 |
-| `/gripper/command` | `control_msgs/GripperCommand` | manipulation → ros2_control | R | 夹爪开合指令 |
-| `/gripper/state` | `control_msgs/JointControllerState` | ros2_control → manipulation | R | 夹爪位置/力矩反馈（§8 判打滑的数据源） |
-| `/task_state` | `warehouse_msgs/TaskState` | task_manager → 上位机/监控 | R | 任务状态机对外状态 |
+| `/gripper_controller/commands` | `std_msgs/Float64MultiArray` | manipulation → ros2_control | R | 夹爪左右指位置指令（顺序：左指、右指） |
+| `/joint_states`（夹爪） | `sensor_msgs/JointState` | ros2_control → manipulation | R | 夹爪位置/速度/力矩反馈（§8 判打滑与卡阻数据源） |
+| `/task_manager/state` | `warehouse_msgs/TaskState` | task_manager → 上位机/监控 | R | 任务状态机对外状态 |
 | `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | 各节点 → 监控 | R | 自检与故障上报（M2 起 imu_node 已发布：链路、帧计数、校验和错误、重连次数、帧龄；M7 扩展） |
 | `/tf`、`/tf_static` | `tf2_msgs/TFMessage` | 见 §5 | `/tf` R；`/tf_static` T | 坐标变换 |
 
@@ -110,7 +110,7 @@ QoS 约定：`S` = `rclcpp::SensorDataQoS`（BEST_EFFORT，深度 5）；`R` = R
 | 接口 | 类型 | 服务端 ← 客户端 | 说明 |
 | --- | --- | --- | --- |
 | `/perception/detect_object` | `warehouse_msgs/srv/DetectObject` | perception ← task_manager / manipulation | "要一次准结果"的同步查询；支持 ROI 与置信度阈值 |
-| `/task_manager/submit_task` | `warehouse_msgs/srv/SubmitTask` | task_manager ← WMS 网关 | WMS 下发指令（FETCH/CANCEL/STATUS），返回 `task_id` |
+| `/wms/submit_task` | `warehouse_msgs/srv/SubmitTask` | task_manager ← WMS 网关 | WMS 下发指令（FETCH/CANCEL/STATUS），返回 `task_id` |
 | `/grasp_box` | `warehouse_msgs/action/GraspBox` | manipulation ← task_manager | 抓取并放置；`dry_run` 用于安全联调 |
 | `/navigate_to_pose` | `nav2_msgs/action/NavigateToPose` | Nav2 ← task_manager | 导航到点（官方接口，不自造） |
 

@@ -8,6 +8,7 @@ from warehouse_perception.depth_projector import (
     back_project,
     effective_depth_scale,
     grasp_orientation,
+    masked_median_depth,
     median_depth,
     quaternion_to_rotation,
 )
@@ -114,3 +115,26 @@ def test_depth_scale_depends_on_encoding():
     assert effective_depth_scale('32FC1', 0.001) == pytest.approx(1.0)
     assert effective_depth_scale('16UC1', 0.001) == pytest.approx(0.001)
     assert effective_depth_scale('mono16', 0.001) == pytest.approx(0.001)
+
+
+def test_masked_median_depth_uses_only_mask_interior():
+    """In-plane 7x7 masked median ignores background pixels outside the mask."""
+    depth = np.full((20, 20), 3.5, dtype=np.float32)
+    mask = np.zeros((20, 20), dtype=np.uint8)
+    mask[4:16, 4:16] = 255
+    depth[4:16, 4:16] = 0.47
+    depth[10, 10] = 2.80   # 单个面内噪声点应被 7x7 中值滤除
+    result = masked_median_depth(depth, mask, u=10.0, v=10.0, patch=7, scale=1.0)
+    assert result == pytest.approx(0.47)
+
+
+def test_masked_median_depth_rejects_boundary_and_image_border():
+    """Boundary patches with low mask coverage or border clipping are rejected."""
+    depth = np.full((20, 20), 0.5, dtype=np.float32)
+    mask = np.zeros((20, 20), dtype=np.uint8)
+    mask[5:15, 5:15] = 255
+    # 采样点落在边界上：7x7 窗口超过一半在掩膜外，应直接拒判
+    assert masked_median_depth(depth, mask, u=5.0, v=5.0, patch=7, scale=1.0) is None
+    # 采样点贴近图像边缘：7x7 窗口越界，应拒判
+    full_mask = np.full((20, 20), 255, dtype=np.uint8)
+    assert masked_median_depth(depth, full_mask, u=1.0, v=1.0, patch=7, scale=1.0) is None

@@ -7,11 +7,14 @@
 #   输出的 pose.header.frame_id 固定为 base_link；相机系到基坐标系的变换在这里用 TF 完成，
 #   下游（抓取节点）不需要知道相机装在哪。
 
+import time
+
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from geometry_msgs.msg import Point32, Polygon, PoseStamped, Vector3
 from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -20,21 +23,27 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from warehouse_msgs.msg import BoxDetection
 from warehouse_msgs.srv import DetectObject
-from warehouse_perception.color_detector import HsvRange, detect_colour_blob
+from warehouse_perception.color_detector import (
+    HsvRange,
+    largest_detection,
+    mask_from_hsv,
+)
 from warehouse_perception.depth_projector import (
     apply_transform,
     back_project,
     effective_depth_scale,
     grasp_orientation,
-    median_depth,
+    masked_median_depth,
     quaternion_to_rotation,
 )
 
 TOTE_HEIGHT_M = 0.15
 TOTE_WIDTH_M = 0.20
 TOTE_DEPTH_M = 0.30
-# 抓取取样点在检测框中心往下 1/4 框高处：避开箱顶面，落在竖直侧面上（详见 _pose_from_detection）
-FRONT_FACE_SAMPLE_FRACTION = 0.38
+# 抓取取样点优先取检测框中心往下 0.38 框高处（落在竖直侧面）；若该处贴近边缘或图像底边，
+# 边缘拒判会沿中线向内退选，防止米级深度翻面（详见 _pose_from_detection）。
+FRONT_FACE_SAMPLE_FRACTIONS = (0.38, 0.30, 0.22, 0.14, 0.0)
+DETECTION_STALE_S = 2.0
 
 
 class ObjectPerceptionNode(Node):
@@ -50,7 +59,8 @@ class ObjectPerceptionNode(Node):
         self.declare_parameter('depth_topic', '/camera/depth/image_raw')
         self.declare_parameter('camera_info_topic', '/camera/color/camera_info')
         self.declare_parameter('min_area_px', 250.0)
-        self.declare_parameter('depth_patch', 5)
+        self.declare_parameter('depth_patch', 7)
+        self.declare_parameter('min_mask_ratio', 0.75)
         self.declare_parameter('depth_scale', 0.001)
         self.declare_parameter('tf_timeout_s', 0.2)
         self.declare_parameter('detections_topic', '/perception/detections')
@@ -67,6 +77,7 @@ class ObjectPerceptionNode(Node):
         self._base_frame = str(self.get_parameter('base_frame').value)
         self._camera_frame = str(self.get_parameter('camera_frame').value)
         self._depth_patch = int(self.get_parameter('depth_patch').value)
+        self._min_mask_ratio = float(self.get_parameter('min_mask_ratio').value)
         self._depth_scale = float(self.get_parameter('depth_scale').value)
         self._min_area = float(self.get_parameter('min_area_px').value)
         self._tf_timeout = float(self.get_parameter('tf_timeout_s').value)
@@ -86,6 +97,7 @@ class ObjectPerceptionNode(Node):
         self._stamp = None
         self._frame_id = ''
         self._last_detection = None
+        self._last_detection_mono = 0.0
 
         self._detection_publisher = self.create_publisher(
             BoxDetection, str(self.get_parameter('detections_topic').value), 10)
@@ -135,12 +147,16 @@ class ObjectPerceptionNode(Node):
     def _process(self) -> None:
         if self._colour is None or self._camera_info is None:
             return
-        detection = detect_colour_blob(self._colour, self._hsv, self._min_area)
+        mask = mask_from_hsv(self._colour, self._hsv)
+        detection = largest_detection(mask, self._min_area)
         if detection is None:
             self._last_detection = None
             return
 
-        valid, pose, distance = self._pose_from_detection(detection)
+        valid, pose, distance = self._pose_from_detection(detection, mask)
+        if not valid:
+            self._last_detection = None
+            return
         target = self._base_frame
         source = self._frame_id or self._camera_frame
         try:
@@ -166,35 +182,36 @@ class ObjectPerceptionNode(Node):
         self._detection_publisher.publish(message)
         self._marker_publisher.publish(self._build_markers(message))
         self._last_detection = message
+        self._last_detection_mono = time.monotonic()
 
-    def _pose_from_detection(self, detection):
+    def _pose_from_detection(self, detection, mask):
         """
         Return (valid, point_in_camera_frame, distance_m).
 
-        取样点取检测框**中心往下 1/4 框高**处，而不是框中心：
-        相机装在 0.45 m，恰好与周转箱顶面（世界 0.45 m）等高，于是框中心落在**顶面**上，
-        位姿给出的高度就是箱口上沿 —— 抓取时手爪只能咬住箱子上沿几毫米。
-        M6 实测症状：夹爪确实夹住（开口 0.2998 ≈ 箱宽 0.30），抬起来却脱手，
-        箱子从 z=0.375 掉到 0.10。下移取样点后落在**竖直侧面**上，给出的高度是箱子中段，
-        手爪的 5 cm 高指面能整面贴住箱侧。
+        优先在检测框中心往下 0.38 框高处做 7x7 掩膜内中值取深；若该点落在边界或图像边缘外，
+        按边缘拒判原则沿中线向内退选，确保采样窗口完整位于箱体竖直侧面内部。
         """
         if self._depth is None:
             return False, np.zeros(3), float('nan')
 
-        sample_v = detection.v + FRONT_FACE_SAMPLE_FRACTION * detection.height
-        # 0.25 不够：M8 实测同一场景下目标高度**双模态** —— 多数帧落在竖直侧面（base_link
-        # z≈0.293 ✓），少数帧落到箱**顶面**（z≈0.45~0.53 ✗）。抓取端拿到坏帧就把手爪抬到
-        # 箱顶上方 0.20 m，接近规划直接被判碰撞（MoveIt -27）。取样点再下移才稳定落在侧面。
-        distance = median_depth(self._depth, detection.u, sample_v,
-                                patch=self._depth_patch, scale=self._depth_scale_effective)
-        if distance is None:
+        sample_v = None
+        distance = None
+        for fraction in FRONT_FACE_SAMPLE_FRACTIONS:
+            candidate_v = detection.v + fraction * detection.height
+            candidate_depth = masked_median_depth(
+                self._depth, mask, detection.u, candidate_v,
+                patch=self._depth_patch, scale=self._depth_scale_effective,
+                min_mask_ratio=self._min_mask_ratio)
+            if candidate_depth is not None:
+                sample_v = candidate_v
+                distance = candidate_depth
+                break
+        if distance is None or sample_v is None:
             return False, np.zeros(3), float('nan')
 
         info = self._camera_info
         point = back_project(detection.u, sample_v, distance,
                              fx=info.k[0], fy=info.k[4], cx=info.k[2], cy=info.k[5])
-        # M8 诊断：抓取点高度在 M6（成功，base_link z≈0.31）与 M8（失败，z≈0.46）之间差 0.19 m。
-        # 只靠"结果对不上"无法判定是取样像素、深度还是 TF 出的问题，故把整条链路打出来。
         self.get_logger().info(
             f'取样：blob 中心=({detection.u:.0f}, {detection.v:.0f}) 框高={detection.height:.0f}px '
             f'采样 v={sample_v:.0f} 深度={distance:.3f} m '
@@ -287,22 +304,41 @@ class ObjectPerceptionNode(Node):
 
     # ------------------------------------------------------------------ 服务
     def _on_detect_request(self, request, response):
-        detection = detect_colour_blob(self._colour, self._hsv, self._min_area) \
-            if self._colour is not None else None
+        started = time.monotonic()
+        if request.target_class and request.target_class != self._label:
+            response.found = False
+            response.message = f'不支持的目标类别 {request.target_class}（当前 {self._label}）'
+            response.detections = []
+            response.elapsed_ms = float((time.monotonic() - started) * 1000.0)
+            return response
+
+        mask = mask_from_hsv(self._colour, self._hsv) if self._colour is not None else None
+        detection = largest_detection(mask, self._min_area) if mask is not None else None
         if detection is None:
             response.found = False
             response.message = '视野内未找到匹配的蓝色目标'
             response.detections = []
+            response.elapsed_ms = float((time.monotonic() - started) * 1000.0)
             return response
 
-        if self._last_detection is not None and self._last_detection.pose_valid:
+        fresh = (self._last_detection is not None and
+                 (time.monotonic() - self._last_detection_mono) <= DETECTION_STALE_S)
+        min_conf = float(request.min_confidence)
+        if fresh and self._last_detection.pose_valid and \
+                self._last_detection.confidence >= min_conf:
             response.found = True
             response.message = 'ok'
             response.detections = [self._last_detection]
+        elif fresh and self._last_detection.pose_valid:
+            response.found = False
+            response.message = (f'目标置信度 {self._last_detection.confidence:.2f} '
+                                f'低于阈值 {min_conf:.2f}')
+            response.detections = []
         else:
             response.found = False
-            response.message = '检测到颜色目标但深度/位姿无效（遮挡或深度空洞）'
+            response.message = '检测到颜色目标但深度/位姿无效（边缘拒判、遮挡或深度空洞）'
             response.detections = []
+        response.elapsed_ms = float((time.monotonic() - started) * 1000.0)
         return response
 
 
@@ -312,7 +348,7 @@ def main(args=None) -> None:
     node = ObjectPerceptionNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
