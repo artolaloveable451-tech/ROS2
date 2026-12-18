@@ -132,7 +132,9 @@ bash tools/wsl_stop_sim.sh      # 收摊（含清 /dev/shm/fastrtps_*）
    预热/点动用独立短超时（`warmup_timeout_s`，默认 2.5 s），整个抓取动作有总预算（`grasp_budget_s`，
    默认 120 s）保证故障有界返回；空夹零行程且无接触力归为 `GRIP_SLIP(3)` 而不是硬件故障。
 5. **抓取裕度小**：箱宽 0.30 m、开口 0.34 m，单侧仅 20 mm；横向偏差必须 < 20 mm，
-   这也是 `align_lateral_tolerance_m = 0.015` 的由来。
+   这也是 `align_lateral_tolerance_m = 0.015` 的由来。接近段用 `computeCartesianPath` 直线规划，
+   且必须显式 `setPoseReferenceFrame(base_link)` —— 它不读 PoseStamped 的 frame，默认参考系
+   `base_footprint` 比 `base_link` 低 0.075 m，不显式指认会让指爪切进箱子下半部。
 6. **六轴全零位奇异**：HOME 姿态用非零位姿规避。
 7. **单实例**：同机只能跑一套 Nav2/仿真，残留进程会导致 `TF_OLD_DATA`。
 

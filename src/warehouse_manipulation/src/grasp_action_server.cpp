@@ -25,6 +25,7 @@
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <moveit/move_group_interface/move_group_interface.h>
+#include <moveit_msgs/msg/robot_trajectory.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -558,6 +559,46 @@ private:
     return moveit::core::MoveItErrorCode::SUCCESS;
   }
 
+  // 直线（笛卡尔）规划：接近段从预抓取位到抓取位只差 10 cm 的直线，必须走笛卡尔路径。
+  // 自由规划（setPoseTarget -> OMPL）在关节空间插值，末端会绕弧线；箱子/托盘没有加进
+  // 规划场景，弧线擦到箱体就会把它推走 —— 2026-12-17 M6 连续两次实测：接近末段指爪出力
+  // 6.35 / 12.59 N，箱子被推深约 4 cm（感知点 0.470 -> 0.509），随后空中合爪、开口 0.2280。
+  // 笛卡尔直线让指爪只沿箱体两侧滑入、掌板停在近端面，不再横向摆进箱体。
+  moveit::core::MoveItErrorCode MoveLinear(const geometry_msgs::msg::PoseStamped & target,
+    const std::string & label)
+  {
+    move_group_->setStartStateToCurrentState();
+    const geometry_msgs::msg::PoseStamped current = move_group_->getCurrentPose();
+    RCLCPP_INFO(get_logger(),
+      "%s 直线参考系=%s（目标系=%s） 当前=(%.3f, %.3f, %.3f) 目标=(%.3f, %.3f, %.3f)",
+      label.c_str(), move_group_->getPoseReferenceFrame().c_str(),
+      target.header.frame_id.c_str(),
+      current.pose.position.x, current.pose.position.y, current.pose.position.z,
+      target.pose.position.x, target.pose.position.y, target.pose.position.z);
+    // computeCartesianPath 的 waypoint 是在 setPoseReferenceFrame 指定的参考系里解释的，
+    // 默认值是机器人模型帧（本工程 SRDF 虚拟关节挂在 odom 上），而目标位姿在 base_link 下：
+    // 两个系原点差 0.075 m（base_footprint 贴地、base_link 离地 0.075 m）。不显式指认，
+    // 直线段会被解释成低 7.5 cm 的路径 —— 指爪切进箱子下半部把箱子撞歪（M6 实测）。
+    move_group_->setPoseReferenceFrame(target.header.frame_id.empty() ?
+      "base_link" : target.header.frame_id);
+    std::vector<geometry_msgs::msg::Pose> waypoints;
+    waypoints.push_back(target.pose);
+    moveit_msgs::msg::RobotTrajectory trajectory;
+    const double fraction = move_group_->computeCartesianPath(waypoints, 0.01, 0.0,
+      trajectory, false);
+    if (fraction < 0.95) {
+      RCLCPP_WARN(get_logger(), "%s 直线规划完成度 %.2f（不足 0.95），回退到自由规划",
+        label.c_str(), fraction);
+      return MoveTo(target, label);
+    }
+    const auto execution = move_group_->execute(trajectory);
+    if (execution != moveit::core::MoveItErrorCode::SUCCESS) {
+      RCLCPP_ERROR(get_logger(), "%s 执行失败（MoveIt 码 %d）", label.c_str(), execution.val);
+      return execution;
+    }
+    return moveit::core::MoveItErrorCode::SUCCESS;
+  }
+
   // MoveIt 错误码 -> 本工程的 error_code：超时单列，其余用调用方给的兜底码
   static uint8_t MapErrorCode(int64_t moveit_code, uint8_t fallback)
   {
@@ -918,12 +959,17 @@ private:
       }
 
       ReportState(goal_handle, "APPROACH", 0.45F);
-      const auto approach_result = MoveTo(tool_pose, "接近");
+      const auto approach_result = MoveLinear(tool_pose, "接近");
       if (approach_result != moveit::core::MoveItErrorCode::SUCCESS) {
         result->error_code = MapErrorCode(approach_result.val,
           GraspBox::Result::ERROR_COLLISION_RISK);
         result->message = "接近过程规划失败（疑似碰撞风险）";
         continue;
+      }
+      if (has_effort_state_ && NormalizedEffort() >= min_grip_effort_ratio_) {
+        RCLCPP_WARN(get_logger(),
+          "接近到位时指爪已受力（归一化出力 %.3f，开口 %.4f m）——疑似接近途中碰到箱子，"
+          "抓取可能已经把目标推离原位", NormalizedEffort(), finger_gap_);
       }
 
       ReportState(goal_handle, "CLOSE", 0.6F);

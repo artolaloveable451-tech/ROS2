@@ -253,6 +253,20 @@ M7 场景 A（抓空）复测时，预热阶段把 180 s 判定窗口耗光：�
 B 场景 `success=True attempts=2`、C 场景 `error_code=2 预抓取位姿不可达`，
 `结果: PASS（三个故障场景均为受控失败/自恢复）`。
 
+#### M6 抓取偶发改成必败的根因：笛卡尔接近段用错了参考系（2026-12-18）
+
+M6 台架抓取出现偶发空夹（APPROACH 末段 2.5~12 N 接触、箱子被推出 4~10 cm）。排查时先以为
+是"OMPL 关节空间弧线擦箱"，把接近段改成 `computeCartesianPath` 直线规划，结果三轮全败。
+根因是 `computeCartesianPath` 的 waypoint 按 `setPoseReferenceFrame` 的参考系解释，默认值
+是机器人模型帧 `base_footprint`（SRDF 虚拟关节挂在 `odom` 下，模型帧落在 `base_footprint`），
+而目标位姿在 `base_link` 下 —— 两者原点在 z 上差 0.075 m，直线段一直被解释成低 7.5 cm 的
+路径，指爪切进箱子下半部把箱子撞歪，随后空中合爪（开口 0.2280）。修复：`MoveLinear` 里显式
+`setPoseReferenceFrame(target.header.frame_id)`（`base_link`），并打印当时参考系与当前/目标位姿。
+复测 `evidence/grasp-smoke-20261218-125221.log` PASS（首次尝试即夹住：开口 0.3000、两指各 60 N，
+抬离 0.120 m）；`evidence/task-smoke-20261218-125451.log` PASS（三条物证全过，抓取判定
+开口 0.3047、两指 60 N）。**注意**：`setPoseTarget(PoseStamped)` 自己会按 header 的 frame 变换，
+只有 `computeCartesianPath` 不吃 PoseStamped、只看参考系 —— 这是这一类"只在直线段出错"的坑。
+
 ## 6. 等你决策的开放项
 
 1. **底盘驱动的归属**（架构文档 D1/B1）：目前 `base_driver_node` 放在 `warehouse_bringup` 包里。
