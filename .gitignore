@@ -29,3 +29,12 @@ Thumbs.db
 # 补丁残留
 *.rej
 *.orig
+
+# 课程论文与汇报文档（本地交付，不入库）
+*.docx
+*.doc
+*.pptx
+*.ppt
+*.pdf
+论文/
+paper_repro/
